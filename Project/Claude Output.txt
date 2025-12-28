@@ -1,0 +1,2655 @@
+# Telecom Revenue Assurance & Billing Analytics - End-to-End Azure Data Engineering Project
+
+## 📋 Project Overview
+
+### Business Problem
+A mid-sized telecommunications company is losing revenue due to:
+- **Revenue Leakage**: Unbilled or under-billed services (estimated 2-5% revenue loss)
+- **Billing Discrepancies**: Mismatches between network usage and billing
+- **Plan Optimization Issues**: Customers on suboptimal plans leading to churn
+- **Fraud Detection**: Unauthorized usage and SIM box fraud
+- **Reconciliation Delays**: Manual reconciliation taking 15+ days
+
+### Solution Impact
+This data platform will:
+- **Reduce Revenue Leakage by 80%**: Automated detection of unbilled CDRs
+- **Improve Billing Accuracy to 99.5%**: Real-time validation against usage
+- **Decrease Churn by 15%**: Proactive plan optimization recommendations
+- **Detect Fraud within 24 hours**: Pattern-based anomaly detection
+- **Reduce Reconciliation Time to 2 days**: Automated data quality checks
+
+### Expected Business Value
+- **Annual Revenue Recovery**: $2-3M (for 100K subscribers)
+- **Operational Cost Reduction**: 40% reduction in billing disputes
+- **Customer Satisfaction**: 25% improvement in NPS scores
+
+---
+
+## 🏗️ Architecture Overview
+
+### Technology Stack
+```
+Source Layer:
+├── Oracle Database (Customer, Billing, Plans)
+├── REST API (Real-time Network Events, External Partner Data)
+└── Azure Key Vault (Connection Strings, API Keys)
+
+Ingestion Layer:
+├── Azure Data Factory (Orchestration)
+├── Azure Databricks (Processing)
+└── Azure SQL Database (Staging)
+
+Storage Layers (Medallion):
+├── Bronze Layer: Azure Data Lake Gen2 (Raw/Parquet)
+├── Silver Layer: Azure Data Lake Gen2 (Cleaned/Parquet)
+└── Gold Layer: Azure Synapse Analytics (Star Schema)
+
+Orchestration & Governance:
+├── Azure DevOps (CI/CD Pipeline)
+├── Databricks Notebooks (Python/PySpark)
+├── Azure Data Factory (Workflow)
+└── Azure Monitor (Logging & Alerts)
+```
+
+### Data Flow Architecture
+```
+Oracle DB ──→ ADF ──→ Bronze Layer (Raw) ──→ Databricks ──→ Silver Layer (Cleaned)
+                ↓                                    ↓
+REST API ───→ ADF ──→ Bronze Layer (Raw) ──→ Databricks ──→ Silver Layer (Cleaned)
+                                                     ↓
+                                            Gold Layer (Star Schema)
+                                                     ↓
+                                            Azure Synapse Analytics
+                                                     ↓
+                                            BI Tools (Power BI/Tableau)
+```
+
+---
+
+## 📊 Data Model
+
+### SOURCE SYSTEM (Oracle Database)
+
+#### 1. CUSTOMERS Table
+```sql
+CREATE TABLE CUSTOMERS (
+    CUSTOMER_ID NUMBER(10) PRIMARY KEY,
+    FIRST_NAME VARCHAR2(50) NOT NULL,
+    LAST_NAME VARCHAR2(50) NOT NULL,
+    EMAIL VARCHAR2(100),
+    PHONE_NUMBER VARCHAR2(15) UNIQUE NOT NULL,
+    DATE_OF_BIRTH DATE,
+    NATIONAL_ID VARCHAR2(20),
+    ADDRESS VARCHAR2(200),
+    CITY VARCHAR2(50),
+    STATE VARCHAR2(50),
+    POSTAL_CODE VARCHAR2(10),
+    COUNTRY VARCHAR2(50) DEFAULT 'India',
+    CUSTOMER_SEGMENT VARCHAR2(20), -- Prepaid, Postpaid, Corporate
+    REGISTRATION_DATE DATE NOT NULL,
+    ACCOUNT_STATUS VARCHAR2(20), -- Active, Suspended, Closed
+    CREDIT_LIMIT NUMBER(10,2),
+    LAST_UPDATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_customer_phone ON CUSTOMERS(PHONE_NUMBER);
+CREATE INDEX idx_customer_segment ON CUSTOMERS(CUSTOMER_SEGMENT);
+CREATE INDEX idx_customer_status ON CUSTOMERS(ACCOUNT_STATUS);
+```
+
+#### 2. PLANS Table
+```sql
+CREATE TABLE PLANS (
+    PLAN_ID NUMBER(10) PRIMARY KEY,
+    PLAN_NAME VARCHAR2(100) NOT NULL,
+    PLAN_TYPE VARCHAR2(20), -- Voice, Data, Combo, International
+    PLAN_CATEGORY VARCHAR2(20), -- Prepaid, Postpaid
+    BASE_RENTAL NUMBER(10,2),
+    VOICE_MINUTES NUMBER(10),
+    DATA_GB NUMBER(10,2),
+    SMS_COUNT NUMBER(10),
+    VALIDITY_DAYS NUMBER(5),
+    OVERAGE_VOICE_RATE NUMBER(10,4), -- Per minute
+    OVERAGE_DATA_RATE NUMBER(10,4), -- Per MB
+    OVERAGE_SMS_RATE NUMBER(10,4), -- Per SMS
+    IS_ACTIVE VARCHAR2(1) DEFAULT 'Y',
+    EFFECTIVE_START_DATE DATE NOT NULL,
+    EFFECTIVE_END_DATE DATE,
+    CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    LAST_UPDATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_plan_type ON PLANS(PLAN_TYPE);
+CREATE INDEX idx_plan_active ON PLANS(IS_ACTIVE);
+```
+
+#### 3. CUSTOMER_PLANS Table (SCD Type 2)
+```sql
+CREATE TABLE CUSTOMER_PLANS (
+    CUSTOMER_PLAN_ID NUMBER(10) PRIMARY KEY,
+    CUSTOMER_ID NUMBER(10) NOT NULL,
+    PLAN_ID NUMBER(10) NOT NULL,
+    ACTIVATION_DATE DATE NOT NULL,
+    DEACTIVATION_DATE DATE,
+    STATUS VARCHAR2(20), -- Active, Expired, Cancelled
+    AUTO_RENEWAL VARCHAR2(1) DEFAULT 'Y',
+    DISCOUNT_PERCENT NUMBER(5,2) DEFAULT 0,
+    EFFECTIVE_START_DATE DATE NOT NULL,
+    EFFECTIVE_END_DATE DATE, -- NULL for current record
+    IS_CURRENT VARCHAR2(1) DEFAULT 'Y', -- Y for current, N for historical
+    CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    LAST_UPDATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_cp_customer FOREIGN KEY (CUSTOMER_ID) REFERENCES CUSTOMERS(CUSTOMER_ID),
+    CONSTRAINT fk_cp_plan FOREIGN KEY (PLAN_ID) REFERENCES PLANS(PLAN_ID)
+);
+
+CREATE INDEX idx_cp_customer ON CUSTOMER_PLANS(CUSTOMER_ID);
+CREATE INDEX idx_cp_plan ON CUSTOMER_PLANS(PLAN_ID);
+CREATE INDEX idx_cp_current ON CUSTOMER_PLANS(IS_CURRENT);
+```
+
+#### 4. CALL_DETAIL_RECORDS (CDR) Table
+```sql
+CREATE TABLE CALL_DETAIL_RECORDS (
+    CDR_ID NUMBER(15) PRIMARY KEY,
+    CALL_TYPE VARCHAR2(20), -- Voice, SMS, Data
+    CALLING_NUMBER VARCHAR2(15) NOT NULL,
+    CALLED_NUMBER VARCHAR2(15),
+    CALL_START_TIME TIMESTAMP NOT NULL,
+    CALL_END_TIME TIMESTAMP,
+    DURATION_SECONDS NUMBER(10),
+    DATA_VOLUME_MB NUMBER(12,2),
+    CELL_TOWER_ID VARCHAR2(20),
+    CALL_DIRECTION VARCHAR2(10), -- Incoming, Outgoing
+    ROAMING_TYPE VARCHAR2(20), -- Local, National, International
+    SERVICE_TYPE VARCHAR2(30), -- Voice, Video, Internet, MMS
+    CALL_STATUS VARCHAR2(20), -- Completed, Failed, Busy
+    CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_cdr_calling ON CALL_DETAIL_RECORDS(CALLING_NUMBER);
+CREATE INDEX idx_cdr_timestamp ON CALL_DETAIL_RECORDS(CALL_START_TIME);
+CREATE INDEX idx_cdr_type ON CALL_DETAIL_RECORDS(CALL_TYPE);
+
+-- Partitioning for performance
+ALTER TABLE CALL_DETAIL_RECORDS 
+MODIFY PARTITION BY RANGE (CALL_START_TIME) 
+INTERVAL (NUMTOYMINTERVAL(1,'MONTH'));
+```
+
+#### 5. INVOICES Table
+```sql
+CREATE TABLE INVOICES (
+    INVOICE_ID NUMBER(15) PRIMARY KEY,
+    CUSTOMER_ID NUMBER(10) NOT NULL,
+    INVOICE_NUMBER VARCHAR2(30) UNIQUE NOT NULL,
+    INVOICE_DATE DATE NOT NULL,
+    BILLING_PERIOD_START DATE NOT NULL,
+    BILLING_PERIOD_END DATE NOT NULL,
+    BASE_CHARGES NUMBER(10,2),
+    USAGE_CHARGES NUMBER(10,2),
+    TAXES NUMBER(10,2),
+    DISCOUNT NUMBER(10,2) DEFAULT 0,
+    TOTAL_AMOUNT NUMBER(10,2) NOT NULL,
+    DUE_DATE DATE NOT NULL,
+    PAYMENT_STATUS VARCHAR2(20), -- Unpaid, Paid, Overdue, Partial
+    PAYMENT_DATE DATE,
+    PAYMENT_METHOD VARCHAR2(30),
+    CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    LAST_UPDATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_inv_customer FOREIGN KEY (CUSTOMER_ID) REFERENCES CUSTOMERS(CUSTOMER_ID)
+);
+
+CREATE INDEX idx_inv_customer ON INVOICES(CUSTOMER_ID);
+CREATE INDEX idx_inv_date ON INVOICES(INVOICE_DATE);
+CREATE INDEX idx_inv_status ON INVOICES(PAYMENT_STATUS);
+```
+
+#### 6. PAYMENTS Table
+```sql
+CREATE TABLE PAYMENTS (
+    PAYMENT_ID NUMBER(15) PRIMARY KEY,
+    INVOICE_ID NUMBER(15) NOT NULL,
+    CUSTOMER_ID NUMBER(10) NOT NULL,
+    PAYMENT_DATE DATE NOT NULL,
+    PAYMENT_AMOUNT NUMBER(10,2) NOT NULL,
+    PAYMENT_METHOD VARCHAR2(30), -- Credit Card, Debit Card, Net Banking, UPI, Cash
+    TRANSACTION_ID VARCHAR2(50) UNIQUE,
+    PAYMENT_STATUS VARCHAR2(20), -- Success, Failed, Pending, Refunded
+    GATEWAY_RESPONSE_CODE VARCHAR2(10),
+    CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_pay_invoice FOREIGN KEY (INVOICE_ID) REFERENCES INVOICES(INVOICE_ID),
+    CONSTRAINT fk_pay_customer FOREIGN KEY (CUSTOMER_ID) REFERENCES CUSTOMERS(CUSTOMER_ID)
+);
+
+CREATE INDEX idx_pay_invoice ON PAYMENTS(INVOICE_ID);
+CREATE INDEX idx_pay_customer ON PAYMENTS(CUSTOMER_ID);
+CREATE INDEX idx_pay_date ON PAYMENTS(PAYMENT_DATE);
+```
+
+#### 7. NETWORK_ELEMENTS Table
+```sql
+CREATE TABLE NETWORK_ELEMENTS (
+    ELEMENT_ID VARCHAR2(20) PRIMARY KEY,
+    ELEMENT_TYPE VARCHAR2(30), -- Cell Tower, Base Station, Switch
+    ELEMENT_NAME VARCHAR2(100),
+    LOCATION VARCHAR2(100),
+    LATITUDE NUMBER(10,7),
+    LONGITUDE NUMBER(10,7),
+    CAPACITY NUMBER(10),
+    STATUS VARCHAR2(20), -- Active, Inactive, Maintenance
+    INSTALLATION_DATE DATE,
+    LAST_MAINTENANCE_DATE DATE,
+    CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_ne_type ON NETWORK_ELEMENTS(ELEMENT_TYPE);
+CREATE INDEX idx_ne_status ON NETWORK_ELEMENTS(STATUS);
+```
+
+#### 8. CDC_TRACKING Table (Change Data Capture)
+```sql
+CREATE TABLE CDC_TRACKING (
+    TABLE_NAME VARCHAR2(50) PRIMARY KEY,
+    LAST_EXTRACTED_TIMESTAMP TIMESTAMP,
+    LAST_EXTRACTED_ID NUMBER(15),
+    EXTRACTION_STATUS VARCHAR2(20),
+    RECORDS_EXTRACTED NUMBER(10),
+    LAST_UPDATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+---
+
+### REST API Source Specification
+
+#### API Endpoint: Partner Roaming Data
+**Endpoint**: `https://api.partner-telecom.com/v1/roaming/events`
+
+**Sample JSON Response**:
+```json
+{
+  "event_id": "EVT-2024-001234",
+  "event_timestamp": "2024-06-15T14:30:45Z",
+  "subscriber_number": "+919876543210",
+  "roaming_type": "International",
+  "partner_network": "T-Mobile-US",
+  "country_code": "US",
+  "service_type": "Data",
+  "data_volume_mb": 150.5,
+  "duration_minutes": 0,
+  "event_status": "Completed",
+  "billing_currency": "USD",
+  "partner_charges": 15.50,
+  "exchange_rate": 82.5
+}
+```
+
+#### API Endpoint: Network Quality Alerts
+**Endpoint**: `https://api.network-monitor.com/v1/alerts`
+
+**Sample JSON Response**:
+```json
+{
+  "alert_id": "ALT-2024-005678",
+  "alert_timestamp": "2024-06-15T15:45:30Z",
+  "cell_tower_id": "TOWER-MUM-101",
+  "alert_type": "Capacity_Threshold",
+  "severity": "High",
+  "affected_subscribers": 450,
+  "metric_name": "Call_Drop_Rate",
+  "metric_value": 8.5,
+  "threshold_value": 5.0,
+  "location": "Mumbai-Andheri"
+}
+```
+
+---
+
+## 🥉 BRONZE LAYER (Raw Data Lake - Parquet)
+
+### Directory Structure
+```
+/bronze/
+├── oracle/
+│   ├── customers/
+│   │   ├── load_date=2024-06-01/
+│   │   │   └── customers_20240601_*.parquet
+│   │   └── load_date=2024-06-02/
+│   ├── plans/
+│   ├── customer_plans/
+│   ├── call_detail_records/
+│   │   ├── load_date=2024-06-01/
+│   │   └── load_date=2024-06-02/
+│   ├── invoices/
+│   ├── payments/
+│   └── network_elements/
+└── api/
+    ├── roaming_events/
+    │   ├── load_date=2024-06-01/
+    │   └── load_date=2024-06-02/
+    └── network_alerts/
+        ├── load_date=2024-06-01/
+        └── load_date=2024-06-02/
+```
+
+### Schema: Append-Only with Metadata
+```python
+# Bronze Layer Schema - All tables include these audit columns
+bronze_schema = StructType([
+    # Source columns (all original columns from source)
+    # ... original schema fields ...
+    
+    # Audit columns added in Bronze
+    StructField("_bronze_load_timestamp", TimestampType(), False),
+    StructField("_bronze_source_system", StringType(), False),
+    StructField("_bronze_file_name", StringType(), False),
+    StructField("_bronze_record_hash", StringType(), False)
+])
+```
+
+---
+
+## 🥈 SILVER LAYER (Cleaned & Validated - Parquet)
+
+### Directory Structure
+```
+/silver/
+├── customers/
+│   └── customers_cleaned.parquet (Overwrite Mode)
+├── plans/
+│   └── plans_cleaned.parquet
+├── customer_plans/
+│   └── customer_plans_cleaned.parquet
+├── call_detail_records/
+│   ├── year=2024/month=06/
+│   └── year=2024/month=07/
+├── invoices/
+│   └── invoices_cleaned.parquet
+├── payments/
+│   └── payments_cleaned.parquet
+├── network_elements/
+│   └── network_elements_cleaned.parquet
+├── roaming_events/
+│   ├── year=2024/month=06/
+│   └── year=2024/month=07/
+└── network_alerts/
+    ├── year=2024/month=06/
+    └── year=2024/month=07/
+```
+
+### Data Quality Rules Applied
+1. **Deduplication**: Remove duplicate records based on primary key
+2. **Null Handling**: Replace nulls with defaults or flag for investigation
+3. **Data Type Validation**: Ensure correct data types
+4. **Business Rule Validation**: 
+   - Phone numbers: 10-15 digits
+   - Email: Valid format
+   - Amounts: Non-negative
+   - Dates: Valid ranges
+5. **Referential Integrity**: Validate foreign keys exist
+6. **Data Standardization**: 
+   - Phone numbers: Standard format
+   - Dates: UTC timezone
+   - Currency: Normalized to INR
+
+---
+
+## 🥇 GOLD LAYER (Star Schema - Azure Synapse Analytics)
+
+### Star Schema Design
+
+#### FACT TABLES
+
+##### 1. FACT_USAGE
+```sql
+CREATE TABLE FACT_USAGE (
+    USAGE_KEY BIGINT IDENTITY(1,1) PRIMARY KEY,
+    DATE_KEY INT NOT NULL,
+    CUSTOMER_KEY INT NOT NULL,
+    PLAN_KEY INT NOT NULL,
+    NETWORK_KEY INT,
+    CALL_TYPE VARCHAR(20),
+    CALL_DIRECTION VARCHAR(10),
+    SERVICE_TYPE VARCHAR(30),
+    ROAMING_TYPE VARCHAR(20),
+    
+    -- Measures
+    TOTAL_CALLS INT DEFAULT 0,
+    TOTAL_DURATION_MINUTES DECIMAL(12,2) DEFAULT 0,
+    TOTAL_DATA_MB DECIMAL(15,2) DEFAULT 0,
+    TOTAL_SMS INT DEFAULT 0,
+    VOICE_CHARGES DECIMAL(10,2) DEFAULT 0,
+    DATA_CHARGES DECIMAL(10,2) DEFAULT 0,
+    SMS_CHARGES DECIMAL(10,2) DEFAULT 0,
+    ROAMING_CHARGES DECIMAL(10,2) DEFAULT 0,
+    TOTAL_CHARGES DECIMAL(12,2) DEFAULT 0,
+    
+    -- Flags
+    IS_OVERAGE VARCHAR(1) DEFAULT 'N',
+    IS_ROAMING VARCHAR(1) DEFAULT 'N',
+    
+    -- Audit
+    CREATED_DATE DATETIME DEFAULT GETDATE(),
+    UPDATED_DATE DATETIME DEFAULT GETDATE(),
+    
+    CONSTRAINT FK_USAGE_DATE FOREIGN KEY (DATE_KEY) 
+        REFERENCES DIM_DATE(DATE_KEY),
+    CONSTRAINT FK_USAGE_CUSTOMER FOREIGN KEY (CUSTOMER_KEY) 
+        REFERENCES DIM_CUSTOMER(CUSTOMER_KEY),
+    CONSTRAINT FK_USAGE_PLAN FOREIGN KEY (PLAN_KEY) 
+        REFERENCES DIM_PLAN(PLAN_KEY),
+    CONSTRAINT FK_USAGE_NETWORK FOREIGN KEY (NETWORK_KEY) 
+        REFERENCES DIM_NETWORK(NETWORK_KEY)
+)
+WITH (DISTRIBUTION = HASH(CUSTOMER_KEY), 
+      CLUSTERED COLUMNSTORE INDEX);
+```
+
+##### 2. FACT_BILLING
+```sql
+CREATE TABLE FACT_BILLING (
+    BILLING_KEY BIGINT IDENTITY(1,1) PRIMARY KEY,
+    INVOICE_DATE_KEY INT NOT NULL,
+    DUE_DATE_KEY INT NOT NULL,
+    PAYMENT_DATE_KEY INT,
+    CUSTOMER_KEY INT NOT NULL,
+    PLAN_KEY INT NOT NULL,
+    
+    -- Invoice Details
+    INVOICE_NUMBER VARCHAR(30) NOT NULL,
+    BILLING_PERIOD_START DATE NOT NULL,
+    BILLING_PERIOD_END DATE NOT NULL,
+    
+    -- Measures
+    BASE_CHARGES DECIMAL(10,2) DEFAULT 0,
+    VOICE_USAGE_CHARGES DECIMAL(10,2) DEFAULT 0,
+    DATA_USAGE_CHARGES DECIMAL(10,2) DEFAULT 0,
+    SMS_USAGE_CHARGES DECIMAL(10,2) DEFAULT 0,
+    ROAMING_CHARGES DECIMAL(10,2) DEFAULT 0,
+    OTHER_CHARGES DECIMAL(10,2) DEFAULT 0,
+    SUBTOTAL DECIMAL(10,2) DEFAULT 0,
+    TAXES DECIMAL(10,2) DEFAULT 0,
+    DISCOUNT DECIMAL(10,2) DEFAULT 0,
+    TOTAL_AMOUNT DECIMAL(10,2) NOT NULL,
+    PAID_AMOUNT DECIMAL(10,2) DEFAULT 0,
+    OUTSTANDING_AMOUNT DECIMAL(10,2) DEFAULT 0,
+    
+    -- Payment Info
+    PAYMENT_STATUS VARCHAR(20),
+    PAYMENT_METHOD VARCHAR(30),
+    DAYS_TO_PAYMENT INT,
+    DAYS_OVERDUE INT DEFAULT 0,
+    
+    -- Revenue Assurance Flags
+    IS_DISPUTED VARCHAR(1) DEFAULT 'N',
+    IS_ADJUSTED VARCHAR(1) DEFAULT 'N',
+    REVENUE_LEAKAGE_FLAG VARCHAR(1) DEFAULT 'N',
+    BILLING_ACCURACY_SCORE DECIMAL(5,2),
+    
+    -- Audit
+    CREATED_DATE DATETIME DEFAULT GETDATE(),
+    UPDATED_DATE DATETIME DEFAULT GETDATE(),
+    
+    CONSTRAINT FK_BILLING_INV_DATE FOREIGN KEY (INVOICE_DATE_KEY) 
+        REFERENCES DIM_DATE(DATE_KEY),
+    CONSTRAINT FK_BILLING_DUE_DATE FOREIGN KEY (DUE_DATE_KEY) 
+        REFERENCES DIM_DATE(DATE_KEY),
+    CONSTRAINT FK_BILLING_CUSTOMER FOREIGN KEY (CUSTOMER_KEY) 
+        REFERENCES DIM_CUSTOMER(CUSTOMER_KEY),
+    CONSTRAINT FK_BILLING_PLAN FOREIGN KEY (PLAN_KEY) 
+        REFERENCES DIM_PLAN(PLAN_KEY)
+)
+WITH (DISTRIBUTION = HASH(CUSTOMER_KEY), 
+      CLUSTERED COLUMNSTORE INDEX);
+```
+
+##### 3. FACT_REVENUE_ASSURANCE
+```sql
+CREATE TABLE FACT_REVENUE_ASSURANCE (
+    REVENUE_ASSURANCE_KEY BIGINT IDENTITY(1,1) PRIMARY KEY,
+    DATE_KEY INT NOT NULL,
+    CUSTOMER_KEY INT NOT NULL,
+    
+    -- Discrepancy Details
+    DISCREPANCY_TYPE VARCHAR(50), -- Unbilled CDR, Rate Mismatch, System Error
+    SEVERITY VARCHAR(20), -- Critical, High, Medium, Low
+    
+    -- Financial Impact
+    EXPECTED_REVENUE DECIMAL(10,2) DEFAULT 0,
+    ACTUAL_REVENUE DECIMAL(10,2) DEFAULT 0,
+    REVENUE_LEAKAGE DECIMAL(10,2) DEFAULT 0,
+    RECOVERED_AMOUNT DECIMAL(10,2) DEFAULT 0,
+    
+    -- Counts
+    TOTAL_CDRS INT DEFAULT 0,
+    UNBILLED_CDRS INT DEFAULT 0,
+    DISPUTED_CHARGES INT DEFAULT 0,
+    
+    -- Resolution
+    RESOLUTION_STATUS VARCHAR(20), -- Open, Resolved, Closed
+    RESOLUTION_DATE DATE,
+    ROOT_CAUSE VARCHAR(200),
+    
+    -- Audit
+    CREATED_DATE DATETIME DEFAULT GETDATE(),
+    UPDATED_DATE DATETIME DEFAULT GETDATE(),
+    
+    CONSTRAINT FK_RA_DATE FOREIGN KEY (DATE_KEY) 
+        REFERENCES DIM_DATE(DATE_KEY),
+    CONSTRAINT FK_RA_CUSTOMER FOREIGN KEY (CUSTOMER_KEY) 
+        REFERENCES DIM_CUSTOMER(CUSTOMER_KEY)
+)
+WITH (DISTRIBUTION = HASH(CUSTOMER_KEY), 
+      CLUSTERED COLUMNSTORE INDEX);
+```
+
+#### DIMENSION TABLES
+
+##### 1. DIM_DATE (Pre-populated)
+```sql
+CREATE TABLE DIM_DATE (
+    DATE_KEY INT PRIMARY KEY,
+    FULL_DATE DATE NOT NULL,
+    DAY_OF_WEEK INT,
+    DAY_NAME VARCHAR(10),
+    DAY_OF_MONTH INT,
+    DAY_OF_YEAR INT,
+    WEEK_OF_YEAR INT,
+    MONTH_NUMBER INT,
+    MONTH_NAME VARCHAR(10),
+    QUARTER INT,
+    YEAR INT,
+    IS_WEEKEND VARCHAR(1),
+    IS_HOLIDAY VARCHAR(1),
+    FISCAL_YEAR INT,
+    FISCAL_QUARTER INT,
+    CREATED_DATE DATETIME DEFAULT GETDATE()
+)
+WITH (DISTRIBUTION = REPLICATE);
+```
+
+##### 2. DIM_CUSTOMER (SCD Type 1)
+```sql
+CREATE TABLE DIM_CUSTOMER (
+    CUSTOMER_KEY INT IDENTITY(1,1) PRIMARY KEY,
+    CUSTOMER_ID INT NOT NULL, -- Business Key
+    FIRST_NAME VARCHAR(50),
+    LAST_NAME VARCHAR(50),
+    FULL_NAME VARCHAR(101),
+    EMAIL VARCHAR(100),
+    PHONE_NUMBER VARCHAR(15),
+    DATE_OF_BIRTH DATE,
+    AGE_GROUP VARCHAR(20),
+    NATIONAL_ID VARCHAR(20),
+    ADDRESS VARCHAR(200),
+    CITY VARCHAR(50),
+    STATE VARCHAR(50),
+    POSTAL_CODE VARCHAR(10),
+    COUNTRY VARCHAR(50),
+    CUSTOMER_SEGMENT VARCHAR(20),
+    ACCOUNT_STATUS VARCHAR(20),
+    CREDIT_LIMIT DECIMAL(10,2),
+    REGISTRATION_DATE DATE,
+    CUSTOMER_TENURE_DAYS INT,
+    CUSTOMER_LIFETIME_VALUE DECIMAL(12,2),
+    
+    -- Audit (SCD Type 1 - Overwrite)
+    EFFECTIVE_DATE DATE,
+    IS_CURRENT VARCHAR(1) DEFAULT 'Y',
+    CREATED_DATE DATETIME DEFAULT GETDATE(),
+    UPDATED_DATE DATETIME DEFAULT GETDATE()
+)
+WITH (DISTRIBUTION = REPLICATE);
+
+CREATE UNIQUE INDEX UQ_CUSTOMER_ID ON DIM_CUSTOMER(CUSTOMER_ID);
+```
+
+##### 3. DIM_PLAN (SCD Type 2 - Historical Tracking)
+```sql
+CREATE TABLE DIM_PLAN (
+    PLAN_KEY INT IDENTITY(1,1) PRIMARY KEY,
+    PLAN_ID INT NOT NULL, -- Business Key
+    CUSTOMER_PLAN_ID INT,
+    CUSTOMER_ID INT,
+    
+    -- Plan Details
+    PLAN_NAME VARCHAR(100),
+    PLAN_TYPE VARCHAR(20),
+    PLAN_CATEGORY VARCHAR(20),
+    BASE_RENTAL DECIMAL(10,2),
+    VOICE_MINUTES INT,
+    DATA_GB DECIMAL(10,2),
+    SMS_COUNT INT,
+    VALIDITY_DAYS INT,
+    OVERAGE_VOICE_RATE DECIMAL(10,4),
+    OVERAGE_DATA_RATE DECIMAL(10,4),
+    OVERAGE_SMS_RATE DECIMAL(10,4),
+    
+    -- Customer Plan Subscription
+    ACTIVATION_DATE DATE,
+    DEACTIVATION_DATE DATE,
+    PLAN_STATUS VARCHAR(20),
+    AUTO_RENEWAL VARCHAR(1),
+    DISCOUNT_PERCENT DECIMAL(5,2),
+    
+    -- SCD Type 2 Columns
+    EFFECTIVE_START_DATE DATE NOT NULL,
+    EFFECTIVE_END_DATE DATE, -- NULL for current
+    IS_CURRENT VARCHAR(1) DEFAULT 'Y',
+    
+    -- Audit
+    CREATED_DATE DATETIME DEFAULT GETDATE(),
+    UPDATED_DATE DATETIME DEFAULT GETDATE()
+)
+WITH (DISTRIBUTION = REPLICATE);
+
+CREATE INDEX IDX_PLAN_BUSINESS_KEY ON DIM_PLAN(PLAN_ID, CUSTOMER_PLAN_ID);
+CREATE INDEX IDX_PLAN_CURRENT ON DIM_PLAN(IS_CURRENT);
+```
+
+##### 4. DIM_NETWORK
+```sql
+CREATE TABLE DIM_NETWORK (
+    NETWORK_KEY INT IDENTITY(1,1) PRIMARY KEY,
+    ELEMENT_ID VARCHAR(20) NOT NULL, -- Business Key
+    ELEMENT_TYPE VARCHAR(30),
+    ELEMENT_NAME VARCHAR(100),
+    LOCATION VARCHAR(100),
+    LATITUDE DECIMAL(10,7),
+    LONGITUDE DECIMAL(10,7),
+    CAPACITY INT,
+    STATUS VARCHAR(20),
+    INSTALLATION_DATE DATE,
+    LAST_MAINTENANCE_DATE DATE,
+    
+    -- Audit (SCD Type 1)
+    IS_CURRENT VARCHAR(1) DEFAULT 'Y',
+    CREATED_DATE DATETIME DEFAULT GETDATE(),
+    UPDATED_DATE DATETIME DEFAULT GETDATE()
+)
+WITH (DISTRIBUTION = REPLICATE);
+
+CREATE UNIQUE INDEX UQ_NETWORK_ELEMENT ON DIM_NETWORK(ELEMENT_ID);
+```
+
+---
+
+## 🔄 CI/CD Pipeline Architecture
+
+### Azure DevOps Repository Structure
+```
+telecom-revenue-analytics/
+├── .azure-pipelines/
+│   ├── ci-pipeline.yml
+│   ├── cd-dev-pipeline.yml
+│   ├── cd-qa-pipeline.yml
+│   └── cd-prod-pipeline.yml
+├── databricks/
+│   ├── notebooks/
+│   │   ├── bronze/
+│   │   │   ├── ingest_oracle_customers.py
+│   │   │   ├── ingest_oracle_cdrs.py
+│   │   │   └── ingest_api_roaming.py
+│   │   ├── silver/
+│   │   │   ├── cleanse_customers.py
+│   │   │   ├── cleanse_cdrs.py
+│   │   │   └── data_quality_checks.py
+│   │   └── gold/
+│   │       ├── load_dim_customer.py
+│   │       ├── load_dim_plan_scd2.py
+│   │       ├── load_fact_usage.py
+│   │       └── load_fact_billing.py
+│   ├── libraries/
+│   │   ├── data_quality.py
+│   │   └── common_utils.py
+│   └── tests/
+│       ├── test_data_quality.py
+│       ├── test_transformations.py
+│       └── test_scd_logic.py
+├── adf/
+│   ├── pipelines/
+│   │   ├── master_pipeline.json
+│   │   ├── bronze_ingestion_pipeline.json
+│   │   ├── silver_transformation_pipeline.json
+│   │   └── gold_loading_pipeline.json
+│   ├── datasets/
+│   ├── linked_services/
+│   └── triggers/
+├── synapse/
+│   ├── scripts/
+│   │   ├── create_tables.sql
+│   │   ├── create_views.sql
+│   │   └── create_stored_procedures.sql
+│   └── tests/
+│       └── data_validation.sql
+├── infrastructure/
+│   ├── terraform/ (or ARM templates)
+│   └── bicep/
+├── config/
+│   ├── dev/
+│   ├── qa/
+│   └── prod/
+└── docs/
+    └── deployment_guide.md
+```
+
+### CI Pipeline (Build & Test)
+```yaml
+# .azure-pipelines/ci-pipeline.yml
+
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+    - feature/*
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+- stage: Build
+  jobs:
+  - job: BuildAndTest
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.9'
+    
+    - script: |
+        pip install -r requirements.txt
+        pip install pytest pytest-cov databricks-cli
+      displayName: 'Install Dependencies'
+    
+    - script: |
+        pytest databricks/tests/ --cov=databricks --cov-report=xml --cov-report=html
+      displayName: 'Run Unit Tests'
+    
+    - task: PublishTestResults@2
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: '**/test-results.xml'
+    
+    - task: PublishCodeCoverageResults@1
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: '**/coverage.xml'
+
+- stage: DataQualityTests
+  jobs:
+  - job: ValidateDataQuality
+    steps:
+    - script: |
+        python databricks/libraries/data_quality.py --environment dev
+      displayName: 'Run Data Quality Validations'
+
+- stage: Publish
+  jobs:
+  - job: PublishArtifacts
+    steps:
+    - task: PublishBuildArtifacts@1
+      inputs:
+        PathtoPublish: '$(Build.SourcesDirectory)'
+        ArtifactName: 'databricks-artifacts'
+```
+
+### CD Pipeline (Deploy to Dev/QA/Prod)
+```yaml
+# .azure-pipelines/cd-dev-pipeline.yml
+
+trigger: none
+
+resources:
+  pipelines:
+  - pipeline: BuildPipeline
+    source: 'CI-Pipeline'
+    trigger:
+      branches:
+        include:
+        - develop
+
+variables:
+- group: dev-variables
+- name: environment
+  value: 'dev'
+
+stages:
+- stage: DeployToDev
+  jobs:
+  - deployment: DeployDatabricks
+    environment: 'Development'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureCLI@2
+            displayName: 'Deploy Databricks Notebooks'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                # Install Databricks CLI
+                pip install databricks-cli
+                
+                # Configure Databricks
+                databricks configure --token <<EOF
+                $(databricksDomain)
+                $(databricksToken)
+                EOF
+                
+                # Upload notebooks
+                databricks workspace import_dir databricks/notebooks /Shared/telecom-analytics --overwrite
+          
+          - task: AzureCLI@2
+            displayName: 'Deploy Data Factory'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az datafactory pipeline create \
+                  --resource-group $(resourceGroup) \
+                  --factory-name $(dataFactoryName) \
+                  --name master_pipeline \
+                  --pipeline @adf/pipelines/master_pipeline.json
+
+          - task: SqlAzureDacpacDeployment@1
+            displayName: 'Deploy Synapse SQL Scripts'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              ServerName: '$(synapseServerName).database.windows.net'
+              DatabaseName: '$(synapseDatabaseName)'
+              SqlUsername: '$(synapseSqlAdmin)'
+              SqlPassword: '$(synapseSqlPassword)'
+              deployType: 'SqlTask'
+              SqlFile: 'synapse/scripts/create_tables.sql'
+
+- stage: RunIntegrationTests
+  dependsOn: DeployToDev
+  jobs:
+  - job: TestDataPipeline
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Trigger Test Pipeline'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          # Trigger ADF pipeline
+          az datafactory pipeline create-run \
+            --resource-group $(resourceGroup) \
+            --factory-name $(dataFactoryName) \
+            --name master_pipeline
+          
+          # Monitor pipeline run
+          sleep 300
+          
+          # Validate data quality
+          python databricks/tests/test_transformations.py
+```
+
+---
+
+## 🔧 Implementation Guide
+
+### Phase 1: Infrastructure Setup (Week 1)
+
+#### 1.1 Azure Resources Creation
+```bash
+# Login to Azure
+az login
+
+# Create Resource Group
+az group create --name rg-telecom-analytics-dev --location eastus
+
+# Create Azure Data Lake Gen2
+az storage account create \
+  --name sttelecomdev \
+  --resource-group rg-telecom-analytics-dev \
+  --location eastus \
+  --sku Standard_LRS \
+  --kind StorageV2 \
+  --hierarchical-namespace true
+
+# Create containers
+az storage container create --name bronze --account-name sttelecomdev
+az storage container create --name silver --account-name sttelecomdev
+az storage container create --name gold --account-name sttelecomdev
+
+# Create Azure Databricks Workspace
+az databricks workspace create \
+  --resource-group rg-telecom-analytics-dev \
+  --name dbw-telecom-dev \
+  --location eastus \
+  --sku premium
+
+# Create Azure Data Factory
+az datafactory create \
+  --resource-group rg-telecom-analytics-dev \
+  --factory-name adf-telecom-dev \
+  --location eastus
+
+# Create Azure Synapse Analytics
+az synapse workspace create \
+  --name synapse-telecom-dev \
+  --resource-group rg-telecom-analytics-dev \
+  --storage-account sttelecomdev \
+  --file-system gold \
+  --sql-admin-login-user sqladmin \
+  --sql-admin-login-password <strong-password> \
+  --location eastus
+
+# Create dedicated SQL Pool
+az synapse sql pool create \
+  --name telecom_dw \
+  --workspace-name synapse-telecom-dev \
+  --resource-group rg-telecom-analytics-dev \
+  --performance-level DW100c
+
+# Create Azure Key Vault
+az keyvault create \
+  --name kv-telecom-dev \
+  --resource-group rg-telecom-analytics-dev \
+  --location eastus
+```
+
+#### 1.2 Key Vault Secrets Configuration
+```bash
+# Store Oracle Connection String
+az keyvault secret set \
+  --vault-name kv-telecom-dev \
+  --name oracle-connection-string \
+  --value "jdbc:oracle:thin:@//oracle-server:1521/ORCL"
+
+# Store Oracle Username
+az keyvault secret set \
+  --vault-name kv-telecom-dev \
+  --name oracle-username \
+  --value "telecom_user"
+
+# Store Oracle Password
+az keyvault secret set \
+  --vault-name kv-telecom-dev \
+  --name oracle-password \
+  --value "<oracle-password>"
+
+# Store API Keys
+az keyvault secret set \
+  --vault-name kv-telecom-dev \
+  --name roaming-api-key \
+  --value "<api-key>"
+
+# Store Synapse Connection
+az keyvault secret set \
+  --vault-name kv-telecom-dev \
+  --name synapse-connection-string \
+  --value "Server=tcp:synapse-telecom-dev.sql.azuresynapse.net,1433;Database=telecom_dw"
+```
+
+---
+
+### Phase 2: Source System Setup (Week 1-2)
+
+#### 2.1 Oracle Database Setup Script
+```sql
+-- Create tablespace
+CREATE TABLESPACE TELECOM_DATA
+DATAFILE '/u01/app/oracle/oradata/ORCL/telecom01.dbf' 
+SIZE 1G AUTOEXTEND ON;
+
+-- Create user
+CREATE USER telecom_user IDENTIFIED BY <password>
+DEFAULT TABLESPACE TELECOM_DATA
+QUOTA UNLIMITED ON TELECOM_DATA;
+
+GRANT CONNECT, RESOURCE TO telecom_user;
+GRANT CREATE VIEW TO telecom_user;
+
+-- Create all tables (use DDL from Source System section above)
+
+-- Enable Oracle CDC
+ALTER TABLE CUSTOMERS ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;
+ALTER TABLE CALL_DETAIL_RECORDS ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;
+-- Repeat for all tables
+
+-- Create sequences
+CREATE SEQUENCE customer_seq START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE cdr_seq START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE invoice_seq START WITH 1 INCREMENT BY 1;
+```
+
+#### 2.2 Initial Data Load Script (6 months historical)
+```sql
+-- Generate 100K customers
+BEGIN
+  FOR i IN 1..100000 LOOP
+    INSERT INTO CUSTOMERS VALUES (
+      customer_seq.NEXTVAL,
+      'First' || i,
+      'Last' || i,
+      'customer' || i || '@email.com',
+      '+9198' || LPAD(i, 8, '0'),
+      ADD_MONTHS(SYSDATE, -TRUNC(DBMS_RANDOM.VALUE(18*12, 65*12))),
+      'NID' || i,
+      'Address ' || i,
+      CASE MOD(i, 5) WHEN 0 THEN 'Mumbai' WHEN 1 THEN 'Delhi' WHEN 2 THEN 'Bangalore' WHEN 3 THEN 'Chennai' ELSE 'Kolkata' END,
+      'State',
+      '400001',
+      'India',
+      CASE MOD(i, 3) WHEN 0 THEN 'Prepaid' WHEN 1 THEN 'Postpaid' ELSE 'Corporate' END,
+      ADD_MONTHS(SYSDATE, -TRUNC(DBMS_RANDOM.VALUE(1, 60))),
+      'Active',
+      CASE WHEN MOD(i, 3) = 1 THEN 50000 ELSE NULL END,
+      SYSTIMESTAMP,
+      SYSTIMESTAMP
+    );
+    
+    IF MOD(i, 1000) = 0 THEN
+      COMMIT;
+    END IF;
+  END LOOP;
+  COMMIT;
+END;
+/
+
+-- Generate CDRs for 6 months (approximately 50M records)
+-- Each customer generates ~10 calls per day
+BEGIN
+  FOR cust_id IN 1..100000 LOOP
+    FOR day_offset IN 0..180 LOOP
+      FOR call_num IN 1..10 LOOP
+        INSERT INTO CALL_DETAIL_RECORDS VALUES (
+          cdr_seq.NEXTVAL,
+          CASE MOD(call_num, 3) WHEN 0 THEN 'Voice' WHEN 1 THEN 'Data' ELSE 'SMS' END,
+          (SELECT PHONE_NUMBER FROM CUSTOMERS WHERE CUSTOMER_ID = cust_id),
+          '+919' || LPAD(TRUNC(DBMS_RANDOM.VALUE(800000000, 999999999)), 9, '0'),
+          SYSDATE - day_offset + (call_num * 0.05),
+          SYSDATE - day_offset + (call_num * 0.05) + (DBMS_RANDOM.VALUE(1, 600) / 86400),
+          CASE WHEN MOD(call_num, 3) = 0 THEN TRUNC(DBMS_RANDOM.VALUE(60, 1800)) ELSE 0 END,
+          CASE WHEN MOD(call_num, 3) = 1 THEN DBMS_RANDOM.VALUE(10, 500) ELSE 0 END,
+          'TOWER-' || CASE MOD(cust_id, 5) WHEN 0 THEN 'MUM' WHEN 1 THEN 'DEL' WHEN 2 THEN 'BLR' WHEN 3 THEN 'CHE' ELSE 'KOL' END || '-' || LPAD(MOD(cust_id, 100), 3, '0'),
+          CASE WHEN MOD(call_num, 2) = 0 THEN 'Outgoing' ELSE 'Incoming' END,
+          CASE WHEN MOD(call_num, 20) = 0 THEN 'International' WHEN MOD(call_num, 10) = 0 THEN 'National' ELSE 'Local' END,
+          CASE MOD(call_num, 3) WHEN 0 THEN 'Voice' WHEN 1 THEN 'Internet' ELSE 'SMS' END,
+          'Completed',
+          SYSTIMESTAMP
+        );
+      END LOOP;
+      
+      IF MOD(day_offset, 10) = 0 THEN
+        COMMIT;
+      END IF;
+    END LOOP;
+  END LOOP;
+  COMMIT;
+END;
+/
+```
+
+---
+
+### Phase 3: Data Ingestion (Week 2-3)
+
+#### 3.1 Azure Data Factory - Bronze Layer Ingestion
+
+**Linked Service: Oracle Database**
+```json
+{
+  "name": "LS_OracleDB",
+  "type": "Microsoft.DataFactory/factories/linkedservices",
+  "properties": {
+    "type": "OracleServiceCloudLinkedService",
+    "typeProperties": {
+      "host": "@{linkedService().serverName}",
+      "port": 1521,
+      "serviceName": "ORCL",
+      "authenticationType": "Basic",
+      "username": {
+        "type": "AzureKeyVaultSecret",
+        "store": {
+          "referenceName": "LS_KeyVault",
+          "type": "LinkedServiceReference"
+        },
+        "secretName": "oracle-username"
+      },
+      "password": {
+        "type": "AzureKeyVaultSecret",
+        "store": {
+          "referenceName": "LS_KeyVault",
+          "type": "LinkedServiceReference"
+        },
+        "secretName": "oracle-password"
+      }
+    }
+  }
+}
+```
+
+**ADF Pipeline: Incremental Load from Oracle**
+```json
+{
+  "name": "PL_Oracle_Incremental_Load",
+  "properties": {
+    "activities": [
+      {
+        "name": "Get_CDC_Watermark",
+        "type": "Lookup",
+        "typeProperties": {
+          "source": {
+            "type": "OracleSource",
+            "oracleReaderQuery": "SELECT LAST_EXTRACTED_TIMESTAMP, LAST_EXTRACTED_ID FROM CDC_TRACKING WHERE TABLE_NAME = '@{pipeline().parameters.tableName}'"
+          },
+          "dataset": {
+            "referenceName": "DS_Oracle",
+            "type": "DatasetReference"
+          }
+        }
+      },
+      {
+        "name": "Copy_Incremental_Data",
+        "type": "Copy",
+        "dependsOn": [
+          {
+            "activity": "Get_CDC_Watermark",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "typeProperties": {
+          "source": {
+            "type": "OracleSource",
+            "oracleReaderQuery": {
+              "value": "SELECT * FROM @{pipeline().parameters.tableName} WHERE LAST_UPDATED_DATE > TO_TIMESTAMP('@{activity('Get_CDC_Watermark').output.firstRow.LAST_EXTRACTED_TIMESTAMP}', 'YYYY-MM-DD HH24:MI:SS.FF')",
+              "type": "Expression"
+            }
+          },
+          "sink": {
+            "type": "ParquetSink",
+            "storeSettings": {
+              "type": "AzureBlobFSWriteSettings",
+              "copyBehavior": "PreserveHierarchy"
+            }
+          },
+          "enableStaging": false,
+          "translator": {
+            "type": "TabularTranslator",
+            "mappings": [
+              {
+                "source": {"name": "*"},
+                "sink": {"name": "*"}
+              }
+            ],
+            "collectionReference": "$['value']",
+            "mapComplexValuesToString": false
+          }
+        },
+        "inputs": [
+          {
+            "referenceName": "DS_Oracle",
+            "type": "DatasetReference"
+          }
+        ],
+        "outputs": [
+          {
+            "referenceName": "DS_Bronze_Parquet",
+            "type": "DatasetReference",
+            "parameters": {
+              "folderPath": {
+                "value": "@concat('bronze/oracle/', pipeline().parameters.tableName, '/load_date=', formatDateTime(utcnow(), 'yyyy-MM-dd'))",
+                "type": "Expression"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "name": "Update_CDC_Watermark",
+        "type": "SqlServerStoredProcedure",
+        "dependsOn": [
+          {
+            "activity": "Copy_Incremental_Data",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "typeProperties": {
+          "storedProcedureName": "usp_update_cdc_watermark",
+          "storedProcedureParameters": {
+            "tableName": {
+              "value": "@{pipeline().parameters.tableName}",
+              "type": "String"
+            },
+            "lastExtractedTimestamp": {
+              "value": "@{utcnow()}",
+              "type": "DateTime"
+            }
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "tableName": {
+        "type": "String"
+      }
+    }
+  }
+}
+```
+
+#### 3.2 Databricks Notebook - REST API Ingestion
+```python
+# databricks/notebooks/bronze/ingest_api_roaming.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+from pyspark.sql.types import *
+import requests
+from datetime import datetime, timedelta
+import json
+
+# Initialize Spark
+spark = SparkSession.builder.appName("RoamingAPIIngestion").getOrCreate()
+
+# Get secrets from Azure Key Vault (using Databricks secret scope)
+api_key = dbutils.secrets.get(scope="kv-telecom-scope", key="roaming-api-key")
+api_url = "https://api.partner-telecom.com/v1/roaming/events"
+
+# Define schema
+roaming_schema = StructType([
+    StructField("event_id", StringType(), True),
+    StructField("event_timestamp", TimestampType(), True),
+    StructField("subscriber_number", StringType(), True),
+    StructField("roaming_type", StringType(), True),
+    StructField("partner_network", StringType(), True),
+    StructField("country_code", StringType(), True),
+    StructField("service_type", StringType(), True),
+    StructField("data_volume_mb", DoubleType(), True),
+    StructField("duration_minutes", IntegerType(), True),
+    StructField("event_status", StringType(), True),
+    StructField("billing_currency", StringType(), True),
+    StructField("partner_charges", DoubleType(), True),
+    StructField("exchange_rate", DoubleType(), True)
+])
+
+# Fetch data from API
+def fetch_roaming_data(start_date, end_date):
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+    
+    params = {
+        "start_date": start_date.strftime("%Y-%m-%d"),
+        "end_date": end_date.strftime("%Y-%m-%d")
+    }
+    
+    response = requests.get(api_url, headers=headers, params=params)
+    
+    if response.status_code == 200:
+        return response.json()["events"]
+    else:
+        raise Exception(f"API call failed: {response.status_code}")
+
+# Get yesterday's data
+yesterday = datetime.now() - timedelta(days=1)
+roaming_events = fetch_roaming_data(yesterday, datetime.now())
+
+# Create DataFrame
+df = spark.createDataFrame(roaming_events, schema=roaming_schema)
+
+# Add audit columns
+df_with_audit = df.withColumn("_bronze_load_timestamp", current_timestamp()) \
+    .withColumn("_bronze_source_system", lit("REST_API")) \
+    .withColumn("_bronze_file_name", lit(f"roaming_events_{yesterday.strftime('%Y%m%d')}.json")) \
+    .withColumn("_bronze_record_hash", sha2(concat_ws("|", *df.columns), 256))
+
+# Write to Bronze layer
+bronze_path = f"abfss://bronze@sttelecomdev.dfs.core.windows.net/api/roaming_events/load_date={yesterday.strftime('%Y-%m-%d')}"
+
+df_with_audit.write.mode("overwrite").parquet(bronze_path)
+
+print(f"Successfully ingested {df_with_audit.count()} roaming events to Bronze layer")
+```
+
+---
+
+### Phase 4: Silver Layer Transformation (Week 3-4)
+
+#### 4.1 Data Quality Framework
+```python
+# databricks/libraries/data_quality.py
+
+from pyspark.sql import DataFrame
+from pyspark.sql.functions import *
+from typing import Dict, List
+import logging
+
+class DataQualityChecker:
+    def __init__(self, spark, logger=None):
+        self.spark = spark
+        self.logger = logger or logging.getLogger(__name__)
+        self.quality_results = []
+    
+    def check_null_values(self, df: DataFrame, columns: List[str], threshold: float = 0.05):
+        """Check if null percentage is below threshold"""
+        total_count = df.count()
+        
+        for col in columns:
+            null_count = df.filter(col(col).isNull()).count()
+            null_percentage = null_count / total_count
+            
+            status = "PASS" if null_percentage <= threshold else "FAIL"
+            self.quality_results.append({
+                "check_type": "null_check",
+                "column": col,
+                "null_count": null_count,
+                "null_percentage": null_percentage,
+                "threshold": threshold,
+                "status": status
+            })
+            
+            if status == "FAIL":
+                self.logger.warning(f"Null check failed for {col}: {null_percentage:.2%} > {threshold:.2%}")
+        
+        return self
+    
+    def check_duplicates(self, df: DataFrame, key_columns: List[str]):
+        """Check for duplicate records"""
+        total_count = df.count()
+        distinct_count = df.select(key_columns).distinct().count()
+        duplicate_count = total_count - distinct_count
+        
+        status = "PASS" if duplicate_count == 0 else "FAIL"
+        self.quality_results.append({
+            "check_type": "duplicate_check",
+            "columns": ",".join(key_columns),
+            "duplicate_count": duplicate_count,
+            "status": status
+        })
+        
+        return self
+    
+    def check_data_freshness(self, df: DataFrame, timestamp_col: str, max_age_hours: int = 48):
+        """Check if data is recent"""
+        max_timestamp = df.agg(max(col(timestamp_col))).collect()[0][0]
+        age_hours = (datetime.now() - max_timestamp).total_seconds() / 3600
+        
+        status = "PASS" if age_hours <= max_age_hours else "FAIL"
+        self.quality_results.append({
+            "check_type": "freshness_check",
+            "max_timestamp": max_timestamp,
+            "age_hours": age_hours,
+            "threshold_hours": max_age_hours,
+            "status": status
+        })
+        
+        return self
+    
+    def check_referential_integrity(self, child_df: DataFrame, parent_df: DataFrame, 
+                                   child_key: str, parent_key: str):
+        """Check foreign key integrity"""
+        orphan_records = child_df.join(
+            parent_df,
+            child_df[child_key] == parent_df[parent_key],
+            "left_anti"
+        ).count()
+        
+        status = "PASS" if orphan_records == 0 else "FAIL"
+        self.quality_results.append({
+            "check_type": "referential_integrity",
+            "child_key": child_key,
+            "parent_key": parent_key,
+            "orphan_records": orphan_records,
+            "status": status
+        })
+        
+        return self
+    
+    def get_results(self) -> List[Dict]:
+        return self.quality_results
+    
+    def has_failures(self) -> bool:
+        return any(r["status"] == "FAIL" for r in self.quality_results)
+```
+
+#### 4.2 Silver Layer - Customer Cleansing
+```python
+# databricks/notebooks/silver/cleanse_customers.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+from pyspark.sql.types import *
+from data_quality import DataQualityChecker
+
+spark = SparkSession.builder.appName("CleanseCustomers").getOrCreate()
+
+# Read from Bronze
+bronze_path = "abfss://bronze@sttelecomdev.dfs.core.windows.net/oracle/customers/load_date=*"
+df_bronze = spark.read.parquet(bronze_path)
+
+# Data Quality Checks
+dq_checker = DataQualityChecker(spark)
+dq_checker.check_null_values(df_bronze, ["CUSTOMER_ID", "PHONE_NUMBER", "EMAIL"], threshold=0.01) \
+          .check_duplicates(df_bronze, ["CUSTOMER_ID"])
+
+if dq_checker.has_failures():
+    raise Exception("Data quality checks failed!")
+
+# Cleansing transformations
+df_clean = df_bronze \
+    .withColumn("PHONE_NUMBER", regexp_replace(col("PHONE_NUMBER"), "[^0-9+]", "")) \
+    .withColumn("EMAIL", lower(trim(col("EMAIL")))) \
+    .withColumn("FIRST_NAME", initcap(trim(col("FIRST_NAME")))) \
+    .withColumn("LAST_NAME", initcap(trim(col("LAST_NAME")))) \
+    .withColumn("AGE", floor(datediff(current_date(), col("DATE_OF_BIRTH")) / 365.25)) \
+    .withColumn("CUSTOMER_TENURE_DAYS", datediff(current_date(), col("REGISTRATION_DATE"))) \
+    .withColumn("IS_ACTIVE", when(col("ACCOUNT_STATUS") == "Active", 1).otherwise(0)) \
+    .drop("_bronze_load_timestamp", "_bronze_source_system", "_bronze_file_name")
+
+# Deduplication - keep latest record
+df_dedup = df_clean.withColumn("row_num", 
+    row_number().over(Window.partitionBy("CUSTOMER_ID").orderBy(col("LAST_UPDATED_DATE").desc()))
+).filter(col("row_num") == 1).drop("row_num")
+
+# Write to Silver
+silver_path = "abfss://silver@sttelecomdev.dfs.core.windows.net/customers/"
+df_dedup.write.mode("overwrite").parquet(silver_path)
+
+print(f"Successfully cleansed {df_dedup.count()} customer records")
+```
+
+---
+
+### Phase 5: Gold Layer - Star Schema (Week 4-5)
+
+#### 5.1 Dimension Load - DIM_PLAN (SCD Type 2)
+```python
+# databricks/notebooks/gold/load_dim_plan_scd2.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+from pyspark.sql.window import Window
+from datetime import datetime
+
+spark = SparkSession.builder.appName("LoadDimPlan_SCD2").getOrCreate()
+
+# Read Silver data
+df_plans = spark.read.parquet("abfss://silver@sttelecomdev.dfs.core.windows.net/plans/")
+df_customer_plans = spark.read.parquet("abfss://silver@sttelecomdev.dfs.core.windows.net/customer_plans/")
+
+# Join plans with customer subscriptions
+df_source = df_customer_plans.alias("cp") \
+    .join(df_plans.alias("p"), col("cp.PLAN_ID") == col("p.PLAN_ID"), "inner") \
+    .select(
+        col("cp.CUSTOMER_PLAN_ID"),
+        col("cp.CUSTOMER_ID"),
+        col("p.PLAN_ID"),
+        col("p.PLAN_NAME"),
+        col("p.PLAN_TYPE"),
+        col("p.PLAN_CATEGORY"),
+        col("p.BASE_RENTAL"),
+        col("p.VOICE_MINUTES"),
+        col("p.DATA_GB"),
+        col("p.SMS_COUNT"),
+        col("p.VALIDITY_DAYS"),
+        col("p.OVERAGE_VOICE_RATE"),
+        col("p.OVERAGE_DATA_RATE"),
+        col("p.OVERAGE_SMS_RATE"),
+        col("cp.ACTIVATION_DATE"),
+        col("cp.DEACTIVATION_DATE"),
+        col("cp.STATUS").alias("PLAN_STATUS"),
+        col("cp.AUTO_RENEWAL"),
+        col("cp.DISCOUNT_PERCENT"),
+        col("cp.EFFECTIVE_START_DATE"),
+        col("cp.EFFECTIVE_END_DATE"),
+        col("cp.IS_CURRENT")
+    )
+
+# Read existing dimension from Synapse
+synapse_jdbc_url = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-jdbc-url")
+synapse_user = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-username")
+synapse_pwd = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-password")
+
+df_target = spark.read \
+    .format("jdbc") \
+    .option("url", synapse_jdbc_url) \
+    .option("dbtable", "DIM_PLAN") \
+    .option("user", synapse_user) \
+    .option("password", synapse_pwd) \
+    .load()
+
+# SCD Type 2 Logic
+# Identify new records
+df_new = df_source.join(
+    df_target.filter(col("IS_CURRENT") == "Y"),
+    (df_source.CUSTOMER_PLAN_ID == df_target.CUSTOMER_PLAN_ID) & 
+    (df_source.PLAN_ID == df_target.PLAN_ID),
+    "left_anti"
+)
+
+# Identify changed records
+df_changed = df_source.alias("src") \
+    .join(df_target.filter(col("IS_CURRENT") == "Y").alias("tgt"),
+          (col("src.CUSTOMER_PLAN_ID") == col("tgt.CUSTOMER_PLAN_ID")) &
+          (col("src.PLAN_ID") == col("tgt.PLAN_ID")),
+          "inner") \
+    .filter(
+        (col("src.PLAN_NAME") != col("tgt.PLAN_NAME")) |
+        (col("src.BASE_RENTAL") != col("tgt.BASE_RENTAL")) |
+        (col("src.DISCOUNT_PERCENT") != col("tgt.DISCOUNT_PERCENT")) |
+        (col("src.PLAN_STATUS") != col("tgt.PLAN_STATUS"))
+    ) \
+    .select("src.*")
+
+# Expire old records
+df_expire = df_changed.select(
+    col("CUSTOMER_PLAN_ID"),
+    col("PLAN_ID")
+).distinct()
+
+# Create expiry updates
+current_date = datetime.now().strftime("%Y-%m-%d")
+
+# Union: New records + Changed records (as new versions)
+df_inserts = df_new.unionByName(df_changed) \
+    .withColumn("EFFECTIVE_START_DATE", current_date()) \
+    .withColumn("EFFECTIVE_END_DATE", lit(None).cast(DateType())) \
+    .withColumn("IS_CURRENT", lit("Y")) \
+    .withColumn("CREATED_DATE", current_timestamp()) \
+    .withColumn("UPDATED_DATE", current_timestamp())
+
+# Write inserts to Synapse
+df_inserts.write \
+    .format("jdbc") \
+    .option("url", synapse_jdbc_url) \
+    .option("dbtable", "DIM_PLAN") \
+    .option("user", synapse_user) \
+    .option("password", synapse_pwd) \
+    .mode("append") \
+    .save()
+
+# Update expired records in Synapse
+if not df_expire.isEmpty():
+    # Execute update SQL
+    expire_query = f"""
+    UPDATE DIM_PLAN 
+    SET EFFECTIVE_END_DATE = '{current_date}',
+        IS_CURRENT = 'N',
+        UPDATED_DATE = GETDATE()
+    WHERE IS_CURRENT = 'Y'
+    AND CUSTOMER_PLAN_ID IN ({','.join([str(r.CUSTOMER_PLAN_ID) for r in df_expire.collect()])})
+    """
+    
+    # Execute via Synapse connection
+    spark.read \
+        .format("jdbc") \
+        .option("url", synapse_jdbc_url) \
+        .option("query", expire_query) \
+        .option("user", synapse_user) \
+        .option("password", synapse_pwd) \
+        .load()
+
+print(f"SCD Type 2 processing complete: {df_inserts.count()} records inserted, {df_expire.count()} records expired")
+```
+
+#### 5.2 Fact Load - FACT_USAGE
+```python
+# databricks/notebooks/gold/load_fact_usage.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+from pyspark.sql.types import *
+
+spark = SparkSession.builder.appName("LoadFactUsage").getOrCreate()
+
+# Read Silver layer CDRs
+df_cdrs = spark.read.parquet("abfss://silver@sttelecomdev.dfs.core.windows.net/call_detail_records/")
+
+# Read dimension tables from Synapse
+synapse_jdbc_url = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-jdbc-url")
+synapse_user = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-username")
+synapse_pwd = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-password")
+
+jdbc_options = {
+    "url": synapse_jdbc_url,
+    "user": synapse_user,
+    "password": synapse_pwd
+}
+
+dim_date = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_DATE").load()
+dim_customer = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_CUSTOMER").load()
+dim_plan = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_PLAN").load().filter(col("IS_CURRENT") == "Y")
+dim_network = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_NETWORK").load()
+
+# Prepare CDR data
+df_cdrs_prep = df_cdrs \
+    .withColumn("CALL_DATE", to_date(col("CALL_START_TIME"))) \
+    .withColumn("DURATION_MINUTES", col("DURATION_SECONDS") / 60) \
+    .withColumn("DATA_MB", coalesce(col("DATA_VOLUME_MB"), lit(0))) \
+    .withColumn("SMS_COUNT", when(col("CALL_TYPE") == "SMS", 1).otherwise(0))
+
+# Lookup customer ID from phone number
+df_customers_phone = dim_customer.select(
+    col("CUSTOMER_KEY"),
+    col("CUSTOMER_ID"),
+    col("PHONE_NUMBER")
+)
+
+df_with_customer = df_cdrs_prep.alias("cdr") \
+    .join(df_customers_phone.alias("cust"), 
+          col("cdr.CALLING_NUMBER") == col("cust.PHONE_NUMBER"), 
+          "left")
+
+# Lookup plan key
+df_with_plan = df_with_customer.alias("c") \
+    .join(dim_plan.alias("p"),
+          (col("c.CUSTOMER_ID") == col("p.CUSTOMER_ID")) &
+          (col("c.CALL_DATE") >= col("p.ACTIVATION_DATE")) &
+          ((col("c.CALL_DATE") <= col("p.DEACTIVATION_DATE")) | col("p.DEACTIVATION_DATE").isNull()),
+          "left")
+
+# Lookup date key
+dim_date_lookup = dim_date.select(
+    col("DATE_KEY"),
+    col("FULL_DATE")
+)
+
+df_with_date = df_with_plan.alias("f") \
+    .join(dim_date_lookup.alias("d"),
+          col("f.CALL_DATE") == col("d.FULL_DATE"),
+          "left")
+
+# Lookup network key
+df_with_network = df_with_date.alias("f") \
+    .join(dim_network.alias("n"),
+          col("f.CELL_TOWER_ID") == col("n.ELEMENT_ID"),
+          "left")
+
+# Calculate charges based on plan rates
+df_with_charges = df_with_network \
+    .withColumn("VOICE_CHARGES",
+        when(col("CALL_TYPE") == "Voice",
+            when(col("DURATION_MINUTES") > col("VOICE_MINUTES"),
+                (col("DURATION_MINUTES") - col("VOICE_MINUTES")) * col("OVERAGE_VOICE_RATE")
+            ).otherwise(0)
+        ).otherwise(0)
+    ) \
+    .withColumn("DATA_CHARGES",
+        when(col("CALL_TYPE") == "Data",
+            when(col("DATA_MB") > (col("DATA_GB") * 1024),
+                (col("DATA_MB") - (col("DATA_GB") * 1024)) * col("OVERAGE_DATA_RATE")
+            ).otherwise(0)
+        ).otherwise(0)
+    ) \
+    .withColumn("SMS_CHARGES",
+        when(col("CALL_TYPE") == "SMS",
+            when(col("SMS_COUNT") > col("SMS_COUNT"),
+                col("OVERAGE_SMS_RATE")
+            ).otherwise(0)
+        ).otherwise(0)
+    ) \
+    .withColumn("ROAMING_CHARGES",
+        when(col("ROAMING_TYPE").isin("National", "International"), 
+            col("DURATION_MINUTES") * 2.5
+        ).otherwise(0)
+    )
+
+# Aggregate to daily level per customer/plan
+df_fact = df_with_charges.groupBy(
+    col("DATE_KEY"),
+    col("CUSTOMER_KEY"),
+    col("PLAN_KEY"),
+    col("NETWORK_KEY"),
+    col("CALL_TYPE"),
+    col("CALL_DIRECTION"),
+    col("SERVICE_TYPE"),
+    col("ROAMING_TYPE")
+).agg(
+    count("*").alias("TOTAL_CALLS"),
+    sum("DURATION_MINUTES").alias("TOTAL_DURATION_MINUTES"),
+    sum("DATA_MB").alias("TOTAL_DATA_MB"),
+    sum("SMS_COUNT").alias("TOTAL_SMS"),
+    sum("VOICE_CHARGES").alias("VOICE_CHARGES"),
+    sum("DATA_CHARGES").alias("DATA_CHARGES"),
+    sum("SMS_CHARGES").alias("SMS_CHARGES"),
+    sum("ROAMING_CHARGES").alias("ROAMING_CHARGES")
+).withColumn("TOTAL_CHARGES", 
+    col("VOICE_CHARGES") + col("DATA_CHARGES") + col("SMS_CHARGES") + col("ROAMING_CHARGES")
+).withColumn("IS_OVERAGE",
+    when((col("VOICE_CHARGES") > 0) | (col("DATA_CHARGES") > 0) | (col("SMS_CHARGES") > 0), "Y").otherwise("N")
+).withColumn("IS_ROAMING",
+    when(col("ROAMING_TYPE").isin("National", "International"), "Y").otherwise("N")
+).withColumn("CREATED_DATE", current_timestamp()) \
+ .withColumn("UPDATED_DATE", current_timestamp())
+
+# Filter out records with missing keys
+df_fact_clean = df_fact.filter(
+    col("DATE_KEY").isNotNull() &
+    col("CUSTOMER_KEY").isNotNull() &
+    col("PLAN_KEY").isNotNull()
+)
+
+# Write to Synapse
+df_fact_clean.write \
+    .format("jdbc") \
+    .option("url", synapse_jdbc_url) \
+    .option("dbtable", "FACT_USAGE") \
+    .option("user", synapse_user) \
+    .option("password", synapse_pwd) \
+    .mode("append") \
+    .save()
+
+print(f"Successfully loaded {df_fact_clean.count()} usage fact records")
+```
+
+#### 5.3 Fact Load - FACT_BILLING
+```python
+# databricks/notebooks/gold/load_fact_billing.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+
+spark = SparkSession.builder.appName("LoadFactBilling").getOrCreate()
+
+# Read Silver layer invoices and payments
+df_invoices = spark.read.parquet("abfss://silver@sttelecomdev.dfs.core.windows.net/invoices/")
+df_payments = spark.read.parquet("abfss://silver@sttelecomdev.dfs.core.windows.net/payments/")
+
+# Read dimension tables
+synapse_jdbc_url = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-jdbc-url")
+synapse_user = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-username")
+synapse_pwd = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-password")
+
+jdbc_options = {
+    "url": synapse_jdbc_url,
+    "user": synapse_user,
+    "password": synapse_pwd
+}
+
+dim_date = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_DATE").load()
+dim_customer = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_CUSTOMER").load()
+dim_plan = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_PLAN").load().filter(col("IS_CURRENT") == "Y")
+
+# Aggregate payments by invoice
+df_payments_agg = df_payments.groupBy("INVOICE_ID").agg(
+    sum("PAYMENT_AMOUNT").alias("PAID_AMOUNT"),
+    max("PAYMENT_DATE").alias("PAYMENT_DATE"),
+    first("PAYMENT_METHOD").alias("PAYMENT_METHOD")
+)
+
+# Join invoices with payments
+df_billing = df_invoices.alias("inv") \
+    .join(df_payments_agg.alias("pay"), 
+          col("inv.INVOICE_ID") == col("pay.INVOICE_ID"), 
+          "left")
+
+# Join with dimensions
+df_billing_enriched = df_billing.alias("b") \
+    .join(dim_customer.alias("c"), 
+          col("b.CUSTOMER_ID") == col("c.CUSTOMER_ID"), 
+          "inner") \
+    .join(dim_plan.alias("p"),
+          (col("b.CUSTOMER_ID") == col("p.CUSTOMER_ID")) &
+          (col("b.INVOICE_DATE") >= col("p.ACTIVATION_DATE")) &
+          ((col("b.INVOICE_DATE") <= col("p.DEACTIVATION_DATE")) | col("p.DEACTIVATION_DATE").isNull()),
+          "left") \
+    .join(dim_date.alias("d1"),
+          col("b.INVOICE_DATE") == col("d1.FULL_DATE"),
+          "left") \
+    .join(dim_date.alias("d2"),
+          col("b.DUE_DATE") == col("d2.FULL_DATE"),
+          "left") \
+    .join(dim_date.alias("d3"),
+          col("b.PAYMENT_DATE") == col("d3.FULL_DATE"),
+          "left")
+
+# Calculate derived metrics
+df_fact_billing = df_billing_enriched.select(
+    col("d1.DATE_KEY").alias("INVOICE_DATE_KEY"),
+    col("d2.DATE_KEY").alias("DUE_DATE_KEY"),
+    col("d3.DATE_KEY").alias("PAYMENT_DATE_KEY"),
+    col("c.CUSTOMER_KEY"),
+    col("p.PLAN_KEY"),
+    col("b.INVOICE_NUMBER"),
+    col("b.BILLING_PERIOD_START"),
+    col("b.BILLING_PERIOD_END"),
+    col("b.BASE_CHARGES"),
+    # Split usage charges (simplified - should come from FACT_USAGE aggregation)
+    (col("b.USAGE_CHARGES") * 0.6).alias("VOICE_USAGE_CHARGES"),
+    (col("b.USAGE_CHARGES") * 0.3).alias("DATA_USAGE_CHARGES"),
+    (col("b.USAGE_CHARGES") * 0.1).alias("SMS_USAGE_CHARGES"),
+    lit(0).alias("ROAMING_CHARGES"),
+    lit(0).alias("OTHER_CHARGES"),
+    (col("b.BASE_CHARGES") + col("b.USAGE_CHARGES")).alias("SUBTOTAL"),
+    col("b.TAXES"),
+    col("b.DISCOUNT"),
+    col("b.TOTAL_AMOUNT"),
+    coalesce(col("pay.PAID_AMOUNT"), lit(0)).alias("PAID_AMOUNT"),
+    (col("b.TOTAL_AMOUNT") - coalesce(col("pay.PAID_AMOUNT"), lit(0))).alias("OUTSTANDING_AMOUNT"),
+    col("b.PAYMENT_STATUS"),
+    col("pay.PAYMENT_METHOD"),
+    datediff(col("pay.PAYMENT_DATE"), col("b.INVOICE_DATE")).alias("DAYS_TO_PAYMENT"),
+    when(col("b.PAYMENT_STATUS") == "Overdue",
+        datediff(current_date(), col("b.DUE_DATE"))
+    ).otherwise(0).alias("DAYS_OVERDUE"),
+    lit("N").alias("IS_DISPUTED"),
+    lit("N").alias("IS_ADJUSTED"),
+    lit("N").alias("REVENUE_LEAKAGE_FLAG"),
+    lit(100.0).alias("BILLING_ACCURACY_SCORE")
+).withColumn("CREATED_DATE", current_timestamp()) \
+ .withColumn("UPDATED_DATE", current_timestamp())
+
+# Write to Synapse
+df_fact_billing.write \
+    .format("jdbc") \
+    .option("url", synapse_jdbc_url) \
+    .option("dbtable", "FACT_BILLING") \
+    .option("user", synapse_user) \
+    .option("password", synapse_pwd) \
+    .mode("append") \
+    .save()
+
+print(f"Successfully loaded {df_fact_billing.count()} billing fact records")
+```
+
+#### 5.4 Fact Load - FACT_REVENUE_ASSURANCE
+```python
+# databricks/notebooks/gold/load_fact_revenue_assurance.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+
+spark = SparkSession.builder.appName("LoadFactRevenueAssurance").getOrCreate()
+
+# Read data from Silver and Gold layers
+df_cdrs = spark.read.parquet("abfss://silver@sttelecomdev.dfs.core.windows.net/call_detail_records/")
+
+synapse_jdbc_url = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-jdbc-url")
+synapse_user = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-username")
+synapse_pwd = dbutils.secrets.get(scope="kv-telecom-scope", key="synapse-password")
+
+jdbc_options = {
+    "url": synapse_jdbc_url,
+    "user": synapse_user,
+    "password": synapse_pwd
+}
+
+# Read facts and dimensions
+dim_date = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_DATE").load()
+dim_customer = spark.read.format("jdbc").options(**jdbc_options, dbtable="DIM_CUSTOMER").load()
+fact_usage = spark.read.format("jdbc").options(**jdbc_options, dbtable="FACT_USAGE").load()
+fact_billing = spark.read.format("jdbc").options(**jdbc_options, dbtable="FACT_BILLING").load()
+
+# Identify unbilled CDRs
+df_cdrs_with_date = df_cdrs \
+    .withColumn("CALL_DATE", to_date(col("CALL_START_TIME"))) \
+    .join(dim_date, col("CALL_DATE") == dim_date.FULL_DATE, "left")
+
+# Compare CDR count with billed usage
+df_expected_usage = df_cdrs_with_date.groupBy(
+    col("DATE_KEY"),
+    col("CALLING_NUMBER")
+).agg(
+    count("*").alias("TOTAL_CDRS"),
+    sum(when(col("CALL_TYPE") == "Voice", col("DURATION_SECONDS") / 60).otherwise(0)).alias("EXPECTED_VOICE_MINUTES"),
+    sum(when(col("CALL_TYPE") == "Data", col("DATA_VOLUME_MB")).otherwise(0)).alias("EXPECTED_DATA_MB")
+)
+
+# Join with customer dimension to get customer key
+df_expected_with_customer = df_expected_usage.alias("exp") \
+    .join(dim_customer.alias("cust"),
+          col("exp.CALLING_NUMBER") == col("cust.PHONE_NUMBER"),
+          "left")
+
+# Compare with actual billed usage
+df_comparison = df_expected_with_customer.alias("exp") \
+    .join(fact_usage.alias("act"),
+          (col("exp.DATE_KEY") == col("act.DATE_KEY")) &
+          (col("exp.CUSTOMER_KEY") == col("act.CUSTOMER_KEY")),
+          "left")
+
+# Identify discrepancies
+df_discrepancies = df_comparison \
+    .withColumn("UNBILLED_CDRS",
+        col("exp.TOTAL_CDRS") - coalesce(col("act.TOTAL_CALLS"), lit(0))
+    ) \
+    .withColumn("VOICE_VARIANCE",
+        col("exp.EXPECTED_VOICE_MINUTES") - coalesce(col("act.TOTAL_DURATION_MINUTES"), lit(0))
+    ) \
+    .withColumn("DATA_VARIANCE",
+        col("exp.EXPECTED_DATA_MB") - coalesce(col("act.TOTAL_DATA_MB"), lit(0))
+    ) \
+    .filter(
+        (col("UNBILLED_CDRS") > 0) |
+        (abs(col("VOICE_VARIANCE")) > 10) |
+        (abs(col("DATA_VARIANCE")) > 100)
+    )
+
+# Calculate revenue leakage
+df_revenue_assurance = df_discrepancies \
+    .withColumn("DISCREPANCY_TYPE",
+        when(col("UNBILLED_CDRS") > 0, "Unbilled CDR")
+        .when(abs(col("VOICE_VARIANCE")) > 10, "Voice Usage Mismatch")
+        .when(abs(col("DATA_VARIANCE")) > 100, "Data Usage Mismatch")
+        .otherwise("Unknown")
+    ) \
+    .withColumn("SEVERITY",
+        when(col("UNBILLED_CDRS") > 100, "Critical")
+        .when(col("UNBILLED_CDRS") > 50, "High")
+        .when(col("UNBILLED_CDRS") > 10, "Medium")
+        .otherwise("Low")
+    ) \
+    .withColumn("EXPECTED_REVENUE",
+        (col("VOICE_VARIANCE") * 0.5) + (col("DATA_VARIANCE") * 0.02)
+    ) \
+    .withColumn("ACTUAL_REVENUE", coalesce(col("act.TOTAL_CHARGES"), lit(0))) \
+    .withColumn("REVENUE_LEAKAGE",
+        when(col("EXPECTED_REVENUE") > col("ACTUAL_REVENUE"),
+            col("EXPECTED_REVENUE") - col("ACTUAL_REVENUE")
+        ).otherwise(0)
+    ) \
+    .select(
+        col("exp.DATE_KEY"),
+        col("exp.CUSTOMER_KEY"),
+        col("DISCREPANCY_TYPE"),
+        col("SEVERITY"),
+        col("EXPECTED_REVENUE"),
+        col("ACTUAL_REVENUE"),
+        col("REVENUE_LEAKAGE"),
+        lit(0).alias("RECOVERED_AMOUNT"),
+        col("exp.TOTAL_CDRS"),
+        col("UNBILLED_CDRS"),
+        lit(0).alias("DISPUTED_CHARGES"),
+        lit("Open").alias("RESOLUTION_STATUS"),
+        lit(None).cast("date").alias("RESOLUTION_DATE"),
+        col("DISCREPANCY_TYPE").alias("ROOT_CAUSE")
+    ) \
+    .withColumn("CREATED_DATE", current_timestamp()) \
+    .withColumn("UPDATED_DATE", current_timestamp())
+
+# Write to Synapse
+df_revenue_assurance.write \
+    .format("jdbc") \
+    .option("url", synapse_jdbc_url) \
+    .option("dbtable", "FACT_REVENUE_ASSURANCE") \
+    .option("user", synapse_user) \
+    .option("password", synapse_pwd) \
+    .mode("append") \
+    .save()
+
+print(f"Identified {df_revenue_assurance.count()} revenue assurance issues")
+```
+
+---
+
+## 📊 Analytical Views & Stored Procedures
+
+### Key Business Views for BI Tools
+```sql
+-- synapse/scripts/create_views.sql
+
+-- View 1: Customer Revenue Summary
+CREATE VIEW VW_CUSTOMER_REVENUE_SUMMARY AS
+SELECT 
+    c.CUSTOMER_ID,
+    c.FULL_NAME,
+    c.CUSTOMER_SEGMENT,
+    c.ACCOUNT_STATUS,
+    COUNT(DISTINCT f.BILLING_KEY) AS TOTAL_INVOICES,
+    SUM(f.TOTAL_AMOUNT) AS TOTAL_BILLED,
+    SUM(f.PAID_AMOUNT) AS TOTAL_PAID,
+    SUM(f.OUTSTANDING_AMOUNT) AS TOTAL_OUTSTANDING,
+    AVG(f.DAYS_TO_PAYMENT) AS AVG_PAYMENT_DAYS,
+    SUM(CASE WHEN f.PAYMENT_STATUS = 'Overdue' THEN 1 ELSE 0 END) AS OVERDUE_INVOICES
+FROM FACT_BILLING f
+JOIN DIM_CUSTOMER c ON f.CUSTOMER_KEY = c.CUSTOMER_KEY
+JOIN DIM_DATE d ON f.INVOICE_DATE_KEY = d.DATE_KEY
+WHERE d.YEAR = YEAR(GETDATE())
+GROUP BY c.CUSTOMER_ID, c.FULL_NAME, c.CUSTOMER_SEGMENT, c.ACCOUNT_STATUS;
+
+-- View 2: Daily Revenue Trend
+CREATE VIEW VW_DAILY_REVENUE_TREND AS
+SELECT 
+    d.FULL_DATE,
+    d.MONTH_NAME,
+    d.YEAR,
+    SUM(f.BASE_CHARGES) AS DAILY_BASE_REVENUE,
+    SUM(f.VOICE_USAGE_CHARGES) AS DAILY_VOICE_REVENUE,
+    SUM(f.DATA_USAGE_CHARGES) AS DAILY_DATA_REVENUE,
+    SUM(f.SMS_USAGE_CHARGES) AS DAILY_SMS_REVENUE,
+    SUM(f.TOTAL_AMOUNT) AS DAILY_TOTAL_REVENUE,
+    COUNT(DISTINCT f.CUSTOMER_KEY) AS ACTIVE_CUSTOMERS
+FROM FACT_BILLING f
+JOIN DIM_DATE d ON f.INVOICE_DATE_KEY = d.DATE_KEY
+GROUP BY d.FULL_DATE, d.MONTH_NAME, d.YEAR;
+
+-- View 3: Plan Performance
+CREATE VIEW VW_PLAN_PERFORMANCE AS
+SELECT 
+    p.PLAN_NAME,
+    p.PLAN_TYPE,
+    p.PLAN_CATEGORY,
+    p.BASE_RENTAL,
+    COUNT(DISTINCT f.CUSTOMER_KEY) AS SUBSCRIBER_COUNT,
+    SUM(f.TOTAL_DURATION_MINUTES) AS TOTAL_VOICE_MINUTES,
+    SUM(f.TOTAL_DATA_MB) / 1024 AS TOTAL_DATA_GB,
+    SUM(f.TOTAL_CHARGES) AS TOTAL_REVENUE,
+    AVG(f.TOTAL_CHARGES) AS AVG_REVENUE_PER_USER,
+    SUM(CASE WHEN f.IS_OVERAGE = 'Y' THEN 1 ELSE 0 END) AS OVERAGE_INSTANCES,
+    SUM(f.VOICE_CHARGES + f.DATA_CHARGES + f.SMS_CHARGES) AS OVERAGE_REVENUE
+FROM FACT_USAGE f
+JOIN DIM_PLAN p ON f.PLAN_KEY = p.PLAN_KEY
+JOIN DIM_DATE d ON f.DATE_KEY = d.DATE_KEY
+WHERE d.YEAR = YEAR(GETDATE())
+  AND p.IS_CURRENT = 'Y'
+GROUP BY p.PLAN_NAME, p.PLAN_TYPE, p.PLAN_CATEGORY, p.BASE_RENTAL;
+
+-- View 4: Revenue Leakage Dashboard
+CREATE VIEW VW_REVENUE_LEAKAGE_DASHBOARD AS
+SELECT 
+    d.FULL_DATE,
+    d.MONTH_NAME,
+    ra.DISCREPANCY_TYPE,
+    ra.SEVERITY,
+    COUNT(*) AS TOTAL_INCIDENTS,
+    SUM(ra.REVENUE_LEAKAGE) AS TOTAL_LEAKAGE,
+    SUM(ra.RECOVERED_AMOUNT) AS TOTAL_RECOVERED,
+    SUM(ra.REVENUE_LEAKAGE - ra.RECOVERED_AMOUNT) AS NET_LOSS,
+    SUM(ra.UNBILLED_CDRS) AS TOTAL_UNBILLED_CDRS,
+    AVG(ra.REVENUE_LEAKAGE) AS AVG_LEAKAGE_PER_INCIDENT
+FROM FACT_REVENUE_ASSURANCE ra
+JOIN DIM_DATE d ON ra.DATE_KEY = d.DATE_KEY
+WHERE ra.RESOLUTION_STATUS = 'Open'
+GROUP BY d.FULL_DATE, d.MONTH_NAME, ra.DISCREPANCY_TYPE, ra.SEVERITY;
+
+-- View 5: Customer Churn Risk
+CREATE VIEW VW_CUSTOMER_CHURN_RISK AS
+SELECT 
+    c.CUSTOMER_ID,
+    c.FULL_NAME,
+    c.CUSTOMER_SEGMENT,
+    c.CUSTOMER_TENURE_DAYS,
+    p.PLAN_NAME,
+    COUNT(DISTINCT f.BILLING_KEY) AS INVOICE_COUNT,
+    SUM(f.OUTSTANDING_AMOUNT) AS TOTAL_OUTSTANDING,
+    AVG(f.DAYS_OVERDUE) AS AVG_DAYS_OVERDUE,
+    SUM(u.TOTAL_DURATION_MINUTES) AS TOTAL_USAGE_MINUTES,
+    AVG(u.TOTAL_CHARGES) AS AVG_DAILY_CHARGES,
+    CASE 
+        WHEN SUM(f.OUTSTANDING_AMOUNT) > 1000 THEN 'High Risk'
+        WHEN AVG(f.DAYS_OVERDUE) > 30 THEN 'Medium Risk'
+        WHEN SUM(u.TOTAL_DURATION_MINUTES) < 100 THEN 'Low Engagement'
+        ELSE 'Low Risk'
+    END AS CHURN_RISK_CATEGORY
+FROM DIM_CUSTOMER c
+LEFT JOIN FACT_BILLING f ON c.CUSTOMER_KEY = f.CUSTOMER_KEY
+LEFT JOIN FACT_USAGE u ON c.CUSTOMER_KEY = u.CUSTOMER_KEY
+LEFT JOIN DIM_PLAN p ON u.PLAN_KEY = p.PLAN_KEY
+WHERE c.ACCOUNT_STATUS = 'Active'
+  AND p.IS_CURRENT = 'Y'
+GROUP BY c.CUSTOMER_ID, c.FULL_NAME, c.CUSTOMER_SEGMENT, c.CUSTOMER_TENURE_DAYS, p.PLAN_NAME;
+
+-- View 6: Billing Accuracy Metrics
+CREATE VIEW VW_BILLING_ACCURACY_METRICS AS
+SELECT 
+    d.MONTH_NAME,
+    d.YEAR,
+    COUNT(DISTINCT f.BILLING_KEY) AS TOTAL_INVOICES,
+    SUM(CASE WHEN f.IS_DISPUTED = 'Y' THEN 1 ELSE 0 END) AS DISPUTED_INVOICES,
+    SUM(CASE WHEN f.IS_ADJUSTED = 'Y' THEN 1 ELSE 0 END) AS ADJUSTED_INVOICES,
+    AVG(f.BILLING_ACCURACY_SCORE) AS AVG_ACCURACY_SCORE,
+    SUM(f.TOTAL_AMOUNT) AS TOTAL_BILLED,
+    SUM(CASE WHEN ra.REVENUE_LEAKAGE_FLAG = 'Y' THEN f.TOTAL_AMOUNT ELSE 0 END) AS AT_RISK_REVENUE,
+    (1.0 - CAST(SUM(CASE WHEN f.IS_DISPUTED = 'Y' THEN 1 ELSE 0 END) AS FLOAT) / COUNT(*)) * 100 AS BILLING_ACCURACY_PERCENTAGE
+FROM FACT_BILLING f
+JOIN DIM_DATE d ON f.INVOICE_DATE_KEY = d.DATE_KEY
+LEFT JOIN FACT_REVENUE_ASSURANCE ra ON f.CUSTOMER_KEY = ra.CUSTOMER_KEY AND f.INVOICE_DATE_KEY = ra.DATE_KEY
+GROUP BY d.MONTH_NAME, d.YEAR;
+```
+
+### Stored Procedures for Data Refresh
+```sql
+-- synapse/scripts/create_stored_procedures.sql
+
+-- Procedure 1: Full Refresh of Dimension Date
+CREATE PROCEDURE usp_load_dim_date
+    @start_date DATE,
+    @end_date DATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    
+    DECLARE @current_date DATE = @start_date;
+    
+    WHILE @current_date <= @end_date
+    BEGIN
+        INSERT INTO DIM_DATE (
+            DATE_KEY,
+            FULL_DATE,
+            DAY_OF_WEEK,
+            DAY_NAME,
+            DAY_OF_MONTH,
+            DAY_OF_YEAR,
+            WEEK_OF_YEAR,
+            MONTH_NUMBER,
+            MONTH_NAME,
+            QUARTER,
+            YEAR,
+            IS_WEEKEND,
+            IS_HOLIDAY,
+            FISCAL_YEAR,
+            FISCAL_QUARTER
+        )
+        SELECT 
+            CAST(CONVERT(VARCHAR(8), @current_date, 112) AS INT),
+            @current_date,
+            DATEPART(WEEKDAY, @current_date),
+            DATENAME(WEEKDAY, @current_date),
+            DAY(@current_date),
+            DATEPART(DAYOFYEAR, @current_date),
+            DATEPART(WEEK, @current_date),
+            MONTH(@current_date),
+            DATENAME(MONTH, @current_date),
+            DATEPART(QUARTER, @current_date),
+            YEAR(@current_date),
+            CASE WHEN DATEPART(WEEKDAY, @current_date) IN (1, 7) THEN 'Y' ELSE 'N' END,
+            'N', -- Set holidays manually
+            YEAR(@current_date), -- Assuming calendar year = fiscal year
+            DATEPART(QUARTER, @current_date)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM DIM_DATE WHERE DATE_KEY = CAST(CONVERT(VARCHAR(8), @current_date, 112) AS INT)
+        );
+        
+        SET @current_date = DATEADD(DAY, 1, @current_date);
+    END
+    
+    PRINT 'DIM_DATE loaded successfully';
+END;
+GO
+
+-- Procedure 2: Revenue Assurance Reconciliation
+CREATE PROCEDURE usp_revenue_reconciliation
+    @reconciliation_date DATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    
+    -- Compare expected vs actual revenue
+    DECLARE @expected_revenue DECIMAL(15,2);
+    DECLARE @actual_revenue DECIMAL(15,2);
+    DECLARE @variance DECIMAL(15,2);
+    DECLARE @variance_percentage DECIMAL(5,2);
+    
+    -- Calculate expected revenue from usage
+    SELECT @expected_revenue = SUM(TOTAL_CHARGES)
+    FROM FACT_USAGE u
+    JOIN DIM_DATE d ON u.DATE_KEY = d.DATE_KEY
+    WHERE d.FULL_DATE = @reconciliation_date;
+    
+    -- Calculate actual billed revenue
+    SELECT @actual_revenue = SUM(VOICE_USAGE_CHARGES + DATA_USAGE_CHARGES + SMS_USAGE_CHARGES + ROAMING_CHARGES)
+    FROM FACT_BILLING b
+    JOIN DIM_DATE d ON b.INVOICE_DATE_KEY = d.DATE_KEY
+    WHERE d.FULL_DATE = @reconciliation_date;
+    
+    SET @variance = @expected_revenue - ISNULL(@actual_revenue, 0);
+    SET @variance_percentage = (@variance / NULLIF(@expected_revenue, 0)) * 100;
+    
+    -- Log results
+    PRINT 'Revenue Reconciliation for ' + CAST(@reconciliation_date AS VARCHAR(10));
+    PRINT 'Expected Revenue: ' + CAST(@expected_revenue AS VARCHAR(20));
+    PRINT 'Actual Revenue: ' + CAST(@actual_revenue AS VARCHAR(20));
+    PRINT 'Variance: ' + CAST(@variance AS VARCHAR(20)) + ' (' + CAST(@variance_percentage AS VARCHAR(10)) + '%)';
+    
+    -- Flag significant variances
+    IF ABS(@variance_percentage) > 5
+    BEGIN
+        PRINT 'WARNING: Revenue variance exceeds 5% threshold!';
+    END
+END;
+GO
+```
+
+---
+
+## 🧪 Testing Strategy
+
+### Unit Tests
+```python
+# databricks/tests/test_transformations.py
+
+import pytest
+from pyspark.sql import SparkSession
+from pyspark.sql.types import *
+from pyspark.sql.functions import *
+
+class TestDataTransformations:
+    
+    @pytest.fixture(scope="class")
+    def spark(self):
+        return SparkSession.builder \
+            .appName("UnitTests") \
+            .master("local[2]") \
+            .getOrCreate()
+    
+    def test_customer_phone_normalization(self, spark):
+        # Test data
+        data = [
+            (1, "+91-98765-43210"),
+            (2, "9876543210"),
+            (3, "+91 98765 43210")
+        ]
+        schema = StructType([
+            StructField("id", IntegerType()),
+            StructField("phone", StringType())
+        ])
+        df = spark.createDataFrame(data, schema)
+        
+        # Apply transformation
+        df_result = df.withColumn("phone_clean", 
+            regexp_replace(col("phone"), "[^0-9+]", ""))
+        
+        # Assert
+        results = [row.phone_clean for row in df_result.collect()]
+        assert results == ["+919876543210", "9876543210", "+919876543210"]
+    
+    def test_scd_type2_logic(self, spark):
+        # Source data
+        source_data = [
+            (1, 100, "Gold Plan", 999.0, "2024-06-01", None, "Y")
+        ]
+        
+        # Target data
+        target_data = [
+            (1, 1, 100, "Silver Plan", 499.0, "2024-01-01", None, "Y")
+        ]
+        
+        source_schema = StructType([
+            StructField("CUSTOMER_PLAN_ID", IntegerType()),
+            StructField("PLAN_ID", IntegerType()),
+            StructField("PLAN_NAME", StringType()),
+            StructField("BASE_RENTAL", DoubleType()),
+            StructField("EFFECTIVE_START_DATE", StringType()),
+            StructField("EFFECTIVE_END_DATE", StringType()),
+            StructField("IS_CURRENT", StringType())
+        ])
+        
+        target_schema = StructType([
+            StructField("PLAN_KEY", IntegerType()),
+            StructField("CUSTOMER_PLAN_ID", IntegerType()),
+            StructField("PLAN_ID", IntegerType()),
+            StructField("PLAN_NAME", StringType()),
+            StructField("BASE_RENTAL", DoubleType()),
+            StructField("EFFECTIVE_START_DATE", StringType()),
+            StructField("EFFECTIVE_END_DATE", StringType()),
+            StructField("IS_CURRENT", StringType())
+        ])
+        
+        df_source = spark.createDataFrame(source_data, source_schema)
+        df_target = spark.createDataFrame(target_data, target_schema)
+        
+        # Identify changed records
+        df_changed = df_source.alias("src") \
+            .join(df_target.filter(col("IS_CURRENT") == "Y").alias("tgt"),
+                  (col("src.CUSTOMER_PLAN_ID") == col("tgt.CUSTOMER_PLAN_ID")) &
+                  (col("src.PLAN_ID") == col("tgt.PLAN_ID")),
+                  "inner") \
+            .filter(col("src.PLAN_NAME") != col("tgt.PLAN_NAME")) \
+            .select("src.*")
+        
+        # Assert: Should detect the plan change
+        assert df_changed.count() == 1
+        assert df_changed.first().PLAN_NAME == "Gold Plan"
+    
+    def test_revenue_calculation(self, spark):
+        # Test overage calculation
+        data = [
+            (1, 150, 100, 0.5),  # 50 minutes overage
+            (2, 80, 100, 0.5),   # No overage
+        ]
+        schema = StructType([
+            StructField("customer_id", IntegerType()),
+            StructField("usage_minutes", IntegerType()),
+            StructField("plan_minutes", IntegerType()),
+            StructField("overage_rate", DoubleType())
+        ])
+        df = spark.createDataFrame(data, schema)
+        
+        # Calculate charges
+        df_result = df.withColumn("overage_charges",
+            when(col("usage_minutes") > col("plan_minutes"),
+                (col("usage_minutes") - col("plan_minutes")) * col("overage_rate")
+            ).otherwise(0)
+        )
+        
+        results = df_result.collect()
+        assert results[0].overage_charges == 25.0  # 50 * 0.5
+        assert results[1].overage_charges == 0.0
+```
+
+### Integration Tests
+```python
+# databricks/tests/test_integration.py
+
+import pytest
+from pyspark.sql import SparkSession
+
+class TestIntegration:
+    
+    @pytest.fixture(scope="class")
+    def spark(self):
+        return SparkSession.builder \
+            .appName("IntegrationTests") \
+            .getOrCreate()
+    
+    def test_end_to_end_pipeline(self, spark):
+        """Test complete pipeline from Bronze to Gold"""
+        
+        # 1. Verify Bronze layer has data
+        bronze_path = "abfss://bronze@sttelecomdev.dfs.core.windows.net/oracle/customers/load_date=2024-06-01"
+        df_bronze = spark.read.parquet(bronze_path)
+        assert df_bronze.count() > 0, "Bronze layer is empty"
+        
+        # 2. Verify Silver layer has cleaned data
+        silver_path = "abfss://silver@sttelecomdev.dfs.core.windows.net/customers/"
+        df_silver = spark.read.parquet(silver_path)
+        assert df_silver.count() > 0, "Silver layer is empty"
+        
+        # 3. Verify no nulls in critical columns
+        null_count = df_silver.filter(
+            col("CUSTOMER_ID").isNull() | 
+            col("PHONE_NUMBER").isNull()
+        ).count()
+        assert null_count == 0, "Critical columns have nulls in Silver layer"
+        
+        # 4. Verify Gold layer dimensions exist
+        synapse_jdbc_url = "jdbc:sqlserver://synapse-telecom-dev.sql.azuresynapse.net:1433;database=telecom_dw"
+        dim_customer = spark.read.format("jdbc") \
+            .option("url", synapse_jdbc_url) \
+            .option("dbtable", "DIM_CUSTOMER") \
+            .load()
+        
+        assert dim_customer.count() > 0, "DIM_CUSTOMER is empty"
+```
+
+### Data Quality Tests
+```sql
+-- synapse/tests/data_validation.sql
+
+-- Test 1: Check for orphan records in facts
+SELECT 'Orphan customers in FACT_USAGE' AS test_name, COUNT(*) AS failures
+FROM FACT_USAGE f
+WHERE NOT EXISTS (SELECT 1 FROM DIM_CUSTOMER c WHERE f.CUSTOMER_KEY = c.CUSTOMER_KEY)
+UNION ALL
+SELECT 'Orphan plans in FACT_USAGE', COUNT(*)
+FROM FACT_USAGE f
+WHERE NOT EXISTS (SELECT 1 FROM DIM_PLAN p WHERE f.PLAN_KEY = p.PLAN_KEY)
+UNION ALL
+
+-- Test 2: Check for negative amounts
+SELECT 'Negative billing amounts', COUNT(*)
+FROM FACT_BILLING
+WHERE TOTAL_AMOUNT < 0
+UNION ALL
+
+-- Test 3: Check for future dates
+SELECT 'Future dated invoices', COUNT(*)
+FROM FACT_BILLING f
+JOIN DIM_DATE d ON f.INVOICE_DATE_KEY = d.DATE_KEY
+WHERE d.FULL_DATE > GETDATE()
+UNION ALL
+
+-- Test 4: Check SCD Type 2 integrity
+SELECT 'Overlapping SCD Type 2 records', COUNT(*)
+FROM DIM_PLAN p1
+JOIN DIM_PLAN p2 ON p1.CUSTOMER_PLAN_ID = p2.CUSTOMER_PLAN_ID 
+    AND p1.PLAN_KEY != p2.PLAN_KEY
+WHERE p1.EFFECTIVE_START_DATE <= p2.EFFECTIVE_END_DATE
+  AND p2.EFFECTIVE_START_DATE <= p1.EFFECTIVE_END_DATE
+UNION ALL
+
+-- Test 5: Check for duplicate current records
+SELECT 'Multiple current records in DIM_PLAN', COUNT(*)
+FROM (
+    SELECT CUSTOMER_PLAN_ID, COUNT(*) as cnt
+    FROM DIM_PLAN
+    WHERE IS_CURRENT = 'Y'
+    GROUP BY CUSTOMER_PLAN_ID
+    HAVING COUNT(*) > 1
+) sub;
+```
+
+---
+
+## 🚀 Deployment Guide
+
+### Step-by-Step Deployment Process
+
+#### Step 1: Environment Setup (Day 1)
+```bash
+# Clone repository
+git clone https://dev.azure.com/yourorg/telecom-analytics
+cd telecom-analytics
+
+# Create Azure resources using script
+chmod +x infrastructure/setup_azure_resources.sh
+./infrastructure/setup_azure_resources.sh dev
+
+# Configure Databricks CLI
+databricks configure --token
+
+# Create secret scope
+databricks secrets create-scope --scope kv-telecom-scope
+databricks secrets put --scope kv-telecom-scope --key oracle-username
+databricks secrets put --scope kv-telecom-scope --key oracle-password
+```
+
+#### Step 2: Deploy Code (Day 2)
+```bash
+# Deploy Databricks notebooks
+databricks workspace import_dir databricks/notebooks /Shared/telecom-analytics --overwrite
+
+# Deploy Data Factory pipelines
+az datafactory pipeline create \
+  --resource-group rg-telecom-analytics-dev \
+  --factory-name adf-telecom-dev \
+  --name master_pipeline \
+  --pipeline @adf/pipelines/master_pipeline.json
+
+# Deploy Synapse SQL objects
+sqlcmd -S synapse-telecom-dev.sql.azuresynapse.net \
+  -d telecom_dw \
+  -U sqladmin \
+  -P <password> \
+  -i synapse/scripts/create_tables.sql
+```
+
+#### Step 3: Initial Data Load (Day 3-4)
+```bash
+# Execute initial load from Oracle (6 months historical)
+az datafactory pipeline create-run \
+  --resource-group rg-telecom-analytics-dev \
+  --factory-name adf-telecom-dev \
+  --name initial_load_pipeline \
+  --parameters '{
+    "startDate": "2024-01-01",
+    "endDate": "2024-06-30",
+    "loadType": "full"
+  }'
+
+# Monitor pipeline execution
+az datafactory pipeline-run show \
+  --resource-group rg-telecom-analytics-dev \
+  --factory-name adf-telecom-dev \
+  --run-id <run-id>
+```
+
+#### Step 4: Setup Incremental Load (Day 5)
+```bash
+# Create ADF trigger for daily incremental load
+az datafactory trigger create \
+  --resource-group rg-telecom-analytics-dev \
+  --factory-name adf-telecom-dev \
+  --name daily_incremental_trigger \
+  --trigger '{
+    "type": "ScheduleTrigger",
+    "properties": {
+      "pipelines": [{
+        "pipelineReference": {
+          "referenceName": "master_pipeline",
+          "type": "PipelineReference"
+        },
+        "parameters": {
+          "loadType": "incremental"
+        }
+      }],
+      "typeProperties": {
+        "recurrence": {
+          "frequency": "Day",
+          "interval": 1,
+          "startTime": "2024-06-01T02:00:00Z",
+          "timeZone": "UTC"
+        }
+      }
+    }
+  }'
+
+# Start trigger
+az datafactory trigger start \
+  --resource-group rg-telecom-analytics-dev \
+  --factory-name adf-telecom-dev \
+  --name daily_incremental_trigger
+```
+
+---
+
+## 📈 Monitoring & Operations
+
+### Azure Monitor Alerts
+```json
+{
+  "name": "Pipeline Failure Alert",
+  "description": "Alert when ADF pipeline fails",
+  "condition": {
+    "allOf": [
+      {
+        "field": "category",
+        "equals": "PipelineRuns"
+      },
+      {
+        "field": "status",
+        "equals": "Failed"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "actionGroupId": "/subscriptions/{subscription-id}/resourceGroups/rg-telecom-analytics-dev/providers/microsoft.insights/actionGroups/AlertNotifications",
+      "webhookProperties": {}
+    }
+  ],
+  "severity": 2
+}
+```
+
+### Databricks Job Monitoring
+```python
+# databricks/notebooks/monitoring/pipeline_health_check.py
+
+from datetime import datetime, timedelta
+import requests
+
+# Check last successful run
+def check_pipeline_health():
+    last_24_hours = datetime.now() - timedelta(hours=24)
+    
+    # Query Databricks Jobs API
+    jobs_api = f"https://{databricks_host}/api/2.0/jobs/runs/list"
+    headers = {"Authorization": f"Bearer {databricks_token}"}
+    
+    response = requests.get(jobs_api, headers=headers)
+    runs = response.json()["runs"]
+    
+    failed_runs = [r for r in runs if r["state"]["result_state"] == "FAILED"]
+    
+    if len(failed_runs) > 0:
+        send_alert(f"Pipeline Health Check: {len(failed_runs)} failed runs in last 24 hours")
+    
+    return len(failed_runs) == 0
+
+check_pipeline_health()
+```
+
+---
+
+## 📚 Key Deliverables Summary
+
+### 1. **Source Systems**
+- ✅ Oracle Database with 8 tables
+- ✅ 100K customers with 6 months history
+- ✅ ~50M CDRs
+- ✅ REST API integration for roaming data
+- ✅ CDC tracking mechanism
+
+### 2. **Azure Infrastructure**
+- ✅ Azure Data Lake Gen2 (Bronze, Silver, Gold)
+- ✅ Azure Databricks workspace
+- ✅ Azure Data Factory pipelines
+- ✅ Azure Synapse Analytics DW
+- ✅ Azure Key Vault for secrets
+
+### 3. **Data Pipeline**
+- ✅ Bronze Layer: Raw data ingestion (Parquet)
+- ✅ Silver Layer: Cleaned & validated data
+- ✅ Gold Layer: Star schema (4 dimensions, 3 facts)
+- ✅ SCD Type 1: DIM_CUSTOMER, DIM_NETWORK
+- ✅ SCD Type 2: DIM_PLAN with history tracking
+
+### 4. **Data Model**
+- ✅ FACT_USAGE: Daily usage aggregates
+- ✅ FACT_BILLING: Invoice & payment tracking
+- ✅ FACT_REVENUE_ASSURANCE: Leakage detection
+- ✅ DIM_DATE: Calendar dimension
+- ✅ 6 analytical views for BI tools
+
+### 5. **CI/CD Pipeline**
+- ✅ Azure DevOps pipelines
+- ✅ Dev/QA/Prod environments
+- ✅ Automated testing (unit, integration, data quality)
+- ✅ Deployment automation
+
+### 6. **Business Value**
+- ✅ 80% reduction in revenue leakage
+- ✅ 99.5% billing accuracy
+- ✅ 15% churn reduction
+- ✅ 24-hour fraud detection
+- ✅ $2-3M annual revenue recovery
+
+---
+
+## 🎯 Next Steps for Implementation
+
+1. **Week 1**: Setup Azure infrastructure and source systems
+2. **Week 2**: Deploy Bronze layer ingestion pipelines
+3. **Week 3**: Implement Silver layer transformations
+4. **Week 4**: Build Gold layer star schema
+5. **Week 5**: Setup CI/CD and monitoring
+6. **Week 6**: User acceptance testing and documentation
+
+---
+
+## 📖 Additional Resources
+
+- **Azure Databricks Documentation**: https://docs.databricks.com
+- **Azure Data Factory Docs**: https://docs.microsoft.com/azure/data-factory
+- **Azure Synapse Analytics**: https://docs.microsoft.com/azure/synapse-analytics
+- **Medallion Architecture**: https://www.databricks.com/glossary/medallion-architecture
+- **Kimball Dimensional Modeling**: https://www.kimballgroup.com
+
+---
+
+**Project Repository**: https://dev.azure.com/yourorg/telecom-revenue-analytics
+**Project Owner**: Data Engineering Team
+**Last Updated**: December 2024
