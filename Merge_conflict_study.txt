@@ -1,3 +1,5 @@
 Master here, I am creating a new file to study conflict.
 
+Hasan here, I am adding more lines to the text. 2+2=5.
+
 Master here, We need to start the azure project asap.
