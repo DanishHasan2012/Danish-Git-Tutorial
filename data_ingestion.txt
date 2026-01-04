@@ -10,3 +10,4 @@ Adding file for Rebase.
 Another file by Rebase.
 
 First line by rebase 2.
+Second line by rebase 2 coming after a master commit.
